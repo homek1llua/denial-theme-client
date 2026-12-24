@@ -1,0 +1,284 @@
+#!/usr/bin/env python3
+"""Theme Engine: Denial's desktop with unlock animations, glass clock, dynamic island, batteries and more.
+
+theme-engine            a small window with the same choices
+theme-engine install    build and use it; also after an update of Denial
+theme-engine off | on   the standard desktop, and back
+theme-engine remove     take everything away again; the themes in ~/.config/denial stay
+theme-engine status
+
+Nothing outside your home folder is changed and no root is needed: Denial's own plugin manager builds a changed copy of
+its desktop, and keeps the running one whenever that fails."""
+import fcntl, json, os, shutil, subprocess, sys, tempfile
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+DATA = Path(os.environ.get('XDG_DATA_HOME') or Path.home() / '.local/share')
+HOME = DATA / 'theme-engine'
+STATE = HOME / 'state.json'
+ENTRIES = {'org.themeengine.Installer.desktop': ('Theme Engine', 'Turn the theme engine on, off or remove it', '{home}/package/theme-engine'),
+           'org.themeengine.Studio.desktop': ('Theme Studio', 'Icons, colours, fingerprint, battery and animations', '{home}/package/files/bin/a52s-unlock-animations')}
+# in the order in which one may need the other
+STOCK = ['denial_clock', 'denial_launcher', 'denial_top_bar', 'denial_pets', 'denial_desktop']
+OURS = [*STOCK, 'denial_lock_studio']
+
+
+class Stop(Exception):
+    pass
+
+
+def plugins(*args, check=True):
+    try:
+        done = subprocess.run(['denial-plugins', *args], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, stdin=subprocess.DEVNULL)
+    except FileNotFoundError:
+        raise Stop('Denial\'s plugin manager is missing. Install the package "denial-plugin-manager" first.') from None
+    if check and done.returncode:
+        raise Stop(f'denial-plugins {" ".join(args)} failed:\n' + '\n'.join((done.stderr or done.stdout).strip().splitlines()[-15:]))
+    return done.stdout
+
+
+def selected():
+    return {p['name']: p['source'] for p in json.loads(plugins('list', '--json'))['plugins'] if p['selected']}
+
+
+def add(source):
+    where = [] if source['kind'] == 'local' else ['--path', source.get('path') or '.', *(['--ref', source['ref']] if source.get('ref') else [])]
+    plugins(*where, 'add', source['location'])
+
+
+def state():
+    try:
+        return json.loads(STATE.read_text())
+    except FileNotFoundError:
+        return {}
+
+
+def mine(sources):
+    return str(HOME) in sources.get('denial_desktop', {}).get('location', '')
+
+
+def version():
+    kit = Path('/usr/lib/denial/plugin-build-kit/kit.json')
+    return str(kit.stat().st_mtime_ns) if kit.exists() else ''
+
+
+def patched(runtime, into):
+    """A copy of Denial's sources with our changes, or nothing at all."""
+    shutil.rmtree(into, ignore_errors=True)
+    shutil.copytree(runtime, into, symlinks=True)
+    for path in [into, *into.rglob('*')]:
+        if not path.is_symlink():
+            path.chmod(path.stat().st_mode | 0o200)
+    done = subprocess.run(['patch', '--batch', '--forward', '--fuzz=2', '-p1', '-i', HERE / 'engine.patch'], cwd=into, capture_output=True, text=True)
+    if done.returncode:
+        shutil.rmtree(into)
+        wrong = [l for l in done.stdout.splitlines() if 'FAILED' in l or "can't find" in l]
+        raise Stop('This Theme Engine does not fit your version of Denial yet. Nothing was changed.\n' + '\n'.join(wrong[:8]))
+    island = into / 'plugins/denial_desktop/lib/src/widgets/island.dart'
+    island.write_text(island.read_text().replace('/usr/local/share/denial-island', str(HOME / 'package/files/sounds')))
+
+
+def choose(sources):
+    """Selects exactly these for the names in OURS."""
+    for name in reversed(OURS):
+        plugins('remove', name, check=False)
+    for name in OURS:
+        if name in sources:
+            add(sources[name])
+
+
+def install(say=print):
+    before = selected()
+    if 'denial_desktop' not in before:
+        raise Stop('Another desktop than Denial\'s own is selected. Turn "Desktop" on in Settings, Plugins first.')
+    runtime = Path(json.loads(plugins('prepare'))['runtime'])
+    if not (runtime / 'plugins/denial_desktop').is_dir():
+        raise Stop(f'Denial\'s desktop is not among the sources in {runtime}.')
+    say('Copying Denial\'s desktop and adding the theme engine')
+    HOME.mkdir(parents=True, exist_ok=True)
+    package, shell, old, new = HOME / 'package', HOME / 'shell', HOME / 'shell.old', HOME / 'shell.new'
+    patched(runtime, new)
+    if HERE != package:
+        shutil.rmtree(package, ignore_errors=True)
+        shutil.copytree(HERE, package)
+    if not state():
+        STATE.write_text(json.dumps({'off': [n for n in STOCK if n not in before], 'others': {n: s for n, s in before.items() if n not in OURS}}))
+    shutil.rmtree(old, ignore_errors=True)
+    if shell.exists():
+        shell.rename(old)
+    new.rename(shell)
+    say('Building. This takes a few minutes; you can go on using your desktop')
+    try:
+        choose({n: {'kind': 'local', 'location': str(shell / 'plugins' / n)} for n in OURS if n in before or n == 'denial_lock_studio'})
+        plugins('apply')
+    except Stop:
+        say('That did not work. Putting the selection back')
+        shutil.rmtree(shell)
+        if old.exists():
+            old.rename(shell)
+        choose(before)
+        if not mine(before):
+            STATE.unlink()
+        raise
+    shutil.rmtree(old, ignore_errors=True)
+    STATE.write_text(json.dumps(state() | {'version': version()}))
+    entries()
+    say('Done. Open Theme Studio to choose a look')
+    if shutil.which('a52s-unlock-animations'):
+        return
+    try:
+        import gi, numpy, PIL, cairo  # noqa: F401
+    except ImportError as error:
+        say(f'Theme Studio still needs a Python package: {error.name}. On Arch: python-gobject libadwaita python-cairo python-numpy python-pillow')
+
+
+def entries():
+    folder = DATA / 'applications'
+    folder.mkdir(parents=True, exist_ok=True)
+    for file, (name, comment, run) in ENTRIES.items():
+        if 'Studio' in name and shutil.which('a52s-unlock-animations'):
+            continue  # this device has it already
+        run = run.format(home=HOME)
+        (folder / file).write_text(f'[Desktop Entry]\nType=Application\nName={name}\nComment={comment}\nCategories=Settings;\nIcon={HOME}/package/files/icon.png\n'
+                                   f'Exec=env "PATH={HOME}/package/files/bin:/usr/local/bin:/usr/bin" "{run}"\n')
+
+
+def off(say=print):
+    say('Changing to the standard desktop')
+    plugins('off')
+
+
+def on(say=print):
+    if not state():
+        raise Stop('The Theme Engine is not installed.')
+    say('Changing to the Theme Engine')
+    plugins('apply')
+
+
+def remove(say=print):
+    was, now = state(), selected()
+    if not was:
+        raise Stop('The Theme Engine is not installed.')
+    say('Building Denial\'s own desktop again. This takes a few minutes')
+    try:
+        plugins('remove', 'denial_lock_studio', check=False)
+        plugins('defaults')
+        for name in was['off']:
+            plugins('remove', name)
+        # what was added since stays too
+        for source in {n: s for n, s in (was['others'] | now).items() if n not in OURS and n in now}.values():
+            add(source)
+        plugins('apply')
+    except Stop:
+        choose({n: s for n, s in now.items() if n in OURS})
+        raise
+    for file in ENTRIES:
+        (DATA / 'applications' / file).unlink(missing_ok=True)
+    shutil.rmtree(HOME)
+    say('Removed. Your themes are still in ~/.config/denial, in case you come back')
+
+
+def standard():
+    return 'standard desktop is running' in plugins('status')
+
+
+def outdated():
+    return state().get('version') != version()
+
+
+def status(say=print):
+    was = state()
+    if not was:
+        return say('Not installed')
+    say('Turned off: the standard desktop is running' if standard() else 'Turned on')
+    if outdated():
+        say('Denial was updated since then. Please install again')
+
+
+def window():
+    import threading
+    import gi
+    gi.require_version('Gtk', '4.0')
+    gi.require_version('Adw', '1')
+    from gi.repository import Adw, Gdk, GLib, Gtk
+
+    def start(app):
+        win = Adw.ApplicationWindow(application=app, title='Theme Engine', default_width=400, default_height=520)
+        page = Adw.StatusPage(paintable=Gdk.Texture.new_from_filename(str(HERE / 'files/icon.png')), title='Theme Engine')
+        page.add_css_class('compact')
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10, halign=Gtk.Align.CENTER)
+        spin = Gtk.Spinner(width_request=32, height_request=32)
+        view = Adw.ToolbarView(content=page)
+        view.add_top_bar(Adw.HeaderBar())
+        buttons = {}
+
+        def refresh(text=None):
+            lines, shown = [], {'install'}
+            try:
+                status(lines.append)
+                if state():
+                    shown = {'remove', 'on' if standard() else 'off'} | ({'install'} if outdated() else set())
+            except Stop as error:
+                lines.append(str(error))
+            page.set_description(GLib.markup_escape_text(text or '\n'.join(lines)))
+            for key, button in buttons.items():
+                button.set_visible(key in shown)
+                button.set_sensitive(True)
+            buttons['install'].set_label('Install again' if state() else 'Install')
+            spin.stop()
+            spin.set_visible(False)
+
+        def run(job):
+            for button in buttons.values():
+                button.set_sensitive(False)
+            spin.start()
+            spin.set_visible(True)
+
+            def work():
+                said = None
+                try:
+                    with only_one():
+                        job(lambda text: GLib.idle_add(page.set_description, GLib.markup_escape_text(text)))
+                except (Stop, OSError) as error:
+                    said = str(error)
+                GLib.idle_add(refresh, said)
+            threading.Thread(target=work).start()  # no daemon: closing the window lets it finish
+
+        for key, label, job, style in (('install', 'Install', install, 'suggested-action'), ('on', 'Turn on', on, 'suggested-action'), ('off', 'Turn off', off, None), ('remove', 'Remove', remove, 'destructive-action')):
+            button = buttons[key] = Gtk.Button(label=label, width_request=220, height_request=46)
+            button.add_css_class('pill')
+            if style:
+                button.add_css_class(style)
+            button.connect('clicked', lambda _, job=job: run(job))
+            box.append(button)
+        box.append(spin)
+        page.set_child(box)
+        win.set_content(view)
+        refresh()
+        win.present()
+    app = Adw.Application(application_id='org.themeengine.Installer')
+    app.connect('activate', start)
+    app.run([])
+
+
+def only_one():
+    lock = open(Path(os.environ.get('XDG_RUNTIME_DIR') or tempfile.gettempdir()) / 'theme-engine.lock', 'w')
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        raise Stop('The Theme Engine is already busy.') from None
+    return lock
+
+
+if __name__ == '__main__':
+    command = sys.argv[1] if len(sys.argv) > 1 else 'window'
+    if len(sys.argv) > 2 or command not in ('window', 'install', 'off', 'on', 'remove', 'status'):
+        sys.exit(__doc__)
+    try:
+        if command in ('window', 'status'):
+            globals()[command]()
+        else:
+            with only_one():
+                globals()[command]()
+    except Stop as error:
+        sys.exit(str(error))
