@@ -1,5 +1,5 @@
 #!/bin/sh
-# curl -fsSL https://raw.githubusercontent.com/homek1llua/denial-theme-client/main/install.sh | sh
+# curl -fsSL https://homek1llua.github.io/theme | sh
 # In a function, so that a download that breaks off runs nothing.
 main() {
     set -eu

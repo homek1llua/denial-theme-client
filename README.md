@@ -3,7 +3,7 @@
 Custom unlock animations, a glass lock screen clock with depth, a lock screen editor, a dynamic island, battery styles,
 fingerprint marks, a music visualizer and icon styles for [Denial](https://github.com/denialwm/denial).
 
-    curl -fsSL https://raw.githubusercontent.com/homek1llua/denial-theme-client/main/install.sh | sh
+    curl -fsSL https://homek1llua.github.io/theme | sh
 
 Run it as your normal user, inside Denial. It takes a few minutes. Afterwards the apps **Theme Studio** (choose a look) and
 **Theme Engine** (turn it off, on, or remove it) are in your launcher.
