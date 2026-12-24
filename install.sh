@@ -11,6 +11,7 @@ main() {
     echo "Downloading Theme Engine"
     curl -fsSL "${THEME_ENGINE_URL:-https://github.com/homek1llua/denial-theme-client/archive/refs/heads/main.tar.gz}" -o "$work/package.tar.gz"
     tar xzf "$work/package.tar.gz" -C "$work" --strip-components=1
+    rm "$work/package.tar.gz"
     "$work/theme-engine" install </dev/null
     echo "To remove it again: open Theme Engine, or run ${XDG_DATA_HOME:-$HOME/.local/share}/theme-engine/package/theme-engine remove"
 }
