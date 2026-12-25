@@ -32,7 +32,14 @@ From a terminal, the command is `~/.local/share/theme-engine/package/theme-engin
 * After an update of Denial: `theme-engine install` again. If the update does not fit yet, nothing is changed.
 * If the desktop ever does not start: `denial-plugins off` in a terminal brings the standard one back.
 
-Not included: live wallpapers and the tall clock font. The lock screen's 3D movement needs a Qualcomm sensor and `ssccli`.
+**Live wallpapers** (Theme Studio → Wallpaper and depth) need a few more packages, because their player is compiled on your
+device. The installer names them at the end; install them and run it again. They start with the session through autostart,
+which Denial only does with systemd; without it, choose the wallpaper again after a restart.
+
+**The figure in front of the clock:** you can paint it yourself in Theme Studio. Finding it automatically also needs
+`onnxruntime` for Python and the model `isnet-anime.onnx` in `/opt/wallpaper-depth`, which are not included.
+
+Not included: the tall clock font. The lock screen's 3D movement needs a Qualcomm sensor and `ssccli`.
 
 This is a changed version of Denial's desktop, not made or supported by the Denial project. GPL-3.0, like Denial,
 whose code in `engine.patch` is Copyright (C) 2026 Doctor Logix.

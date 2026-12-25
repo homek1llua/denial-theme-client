@@ -30,7 +30,7 @@ elif c == 'status': print('Your plugins are running')
 f.write_text(json.dumps(S))
 ''')
 (fake / 'denial-plugins').chmod(0o755)
-env = os.environ | {'PATH': f'{fake}:{os.environ["PATH"]}', 'XDG_DATA_HOME': str(base / 'data'), 'XDG_RUNTIME_DIR': str(base)}
+env = os.environ | {'XDG_CONFIG_HOME': str(base / 'config'), 'PATH': f'{fake}:{os.environ["PATH"]}', 'XDG_DATA_HOME': str(base / 'data'), 'XDG_RUNTIME_DIR': str(base)}
 kind = lambda n: {'kind': 'local', 'location': f'{runtime}/plugins/{n}', 'path': '.'}
 # a user without the clock, and with a plugin of somebody else
 start = {n: kind(n) for n in ('denial_desktop', 'denial_top_bar', 'denial_launcher', 'denial_pets')} | {'denial_taskbar': {'kind': 'git', 'location': 'https://example.org/p.git', 'path': 'plugins/denial_taskbar'}}
@@ -49,6 +49,7 @@ home = base / 'data/theme-engine'
 assert 'compile error' in run('install', ok=False) and now() == start and not (home / 'shell').exists() and 'Not installed' in run('status')
 (base / 'break').unlink()
 run('install')
+assert (home / 'package/files/bin/a52s-live-player').exists() == (base / 'config/autostart/org.themeengine.LiveWallpaper.desktop').exists()
 assert 'denial_clock' not in now() and now()['denial_taskbar'] == start['denial_taskbar'] and str(home) in now()['denial_lock_studio']['location']
 assert (home / 'shell/plugins/denial_desktop/lib/src/widgets/island.dart').exists() and 'Turned on' in run('status')
 assert not (runtime / 'plugins/denial_desktop/lib/src/widgets/island.dart').exists()  # Denial's own files stay as they were
@@ -66,7 +67,7 @@ file.write_text('// all new\n')
 assert 'Nothing was changed' in run('install', ok=False, program=own) and now() == before and (home / 'shell').exists()
 file.write_text(text)
 run('remove', program=own)
-assert now() == start and not home.exists() and not list((base / 'data/applications').iterdir())
+assert now() == start and not home.exists() and not list((base / 'data/applications').iterdir()) and not list((base / 'config').glob('autostart/*'))
 
 # a failure to open is shown, with the reason and the command to fix it
 (fake / 'zenity').write_text(f'#!/bin/sh\nprintf "%s\\n" "$@" > {base}/shown\n')

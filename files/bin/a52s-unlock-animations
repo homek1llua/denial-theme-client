@@ -798,7 +798,7 @@ class App(Adw.Application):
                 GLib.source_remove(pulse); self.work.set_visible(False)
                 if ok: self.live('use', name, done=lambda *_: (self.follow_figure(name), self.list_walls()))
             self.live('import', path, f'{focus:.3f}', done=done)
-        w, h = pic.get_width(), pic.get_height(); part = h * W / H / w
+        w, h = pic.get_width(), pic.get_height(); s = self.get_active_window().get_display().get_monitors()[0].get_geometry(); part = h * s.width / s.height / w
         if part > .93: return go()
         # wider than the screen: which part of it
         area = Gtk.DrawingArea(content_width=300, content_height=round(300 * h / w)); at = Gtk.Adjustment(value=.5, lower=0, upper=1, step_increment=.01)

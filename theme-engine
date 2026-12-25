@@ -31,6 +31,11 @@ PACKAGES = {'arch': 'sudo pacman -S --needed python-gobject gtk4 libadwaita pyth
             'debian': 'sudo apt install python3-gi python3-gi-cairo gir1.2-gtk-4.0 gir1.2-adw-1 python3-numpy python3-pil adwaita-icon-theme librsvg2-common',
             'fedora': 'sudo dnf install python3-gobject gtk4 libadwaita python3-cairo python3-numpy python3-pillow adwaita-icon-theme librsvg2',
             'alpine': 'sudo apk add py3-gobject3 py3-cairo gtk4.0 libadwaita py3-numpy py3-pillow adwaita-icon-theme librsvg'}
+LIVE = {'arch': 'sudo pacman -S --needed gcc pkgconf wayland wayland-protocols libglvnd ffmpeg python-opencv',
+        'debian': 'sudo apt install gcc pkg-config libwayland-dev wayland-protocols libegl-dev libgles-dev libavformat-dev libavcodec-dev ffmpeg python3-opencv procps',
+        'fedora': 'sudo dnf install gcc pkgconf wayland-devel wayland-protocols-devel libglvnd-devel libavformat-free-devel libavcodec-free-devel ffmpeg-free python3-opencv procps-ng',
+        'alpine': 'sudo apk add build-base pkgconf wayland-dev wayland-protocols mesa-dev ffmpeg-dev ffmpeg py3-opencv procps'}
+AUTOSTART = Path(os.environ.get('XDG_CONFIG_HOME') or Path.home() / '.config') / 'autostart/org.themeengine.LiveWallpaper.desktop'
 # in the order in which one may need the other
 STOCK = ['denial_clock', 'denial_launcher', 'denial_top_bar', 'denial_pets', 'denial_desktop']
 OURS = [*STOCK, 'denial_lock_studio']
@@ -137,8 +142,33 @@ def install(say=print):
     STATE.write_text(json.dumps(state() | {'version': version()}))
     entries()
     say('Done. Open Theme Studio to choose a look')
-    if why := missing():
-        say(why)
+    for why in (missing(), live()):
+        if why:
+            say('\n' + why)
+
+
+def here(commands):
+    try:
+        system = platform.freedesktop_os_release()
+    except OSError:
+        return None
+    return next((commands[n] for n in [system.get('ID', ''), *system.get('ID_LIKE', '').split()] if n in commands), None)
+
+
+def live():
+    """Compiles the player of the live wallpapers; what that still needs, as a text for the user, or nothing."""
+    if shutil.which('a52s-live-wallpaper'):
+        return ''  # this device has it already
+    tools = HOME / 'package/files'
+    done = subprocess.run(['sh', tools / 'live/build.sh', tools / 'bin/a52s-live-player'], capture_output=True, text=True)
+    lacks = [n for n in ('ffmpeg', 'ffprobe', 'pgrep') if not shutil.which(n)]
+    if done.returncode or lacks:
+        how = here(LIVE) or 'a C compiler, pkg-config, ffmpeg, procps, OpenCV for Python, and the development files of Wayland, wayland-protocols, EGL, OpenGL ES and ffmpeg'
+        reason = f'{lacks[0]} not found' if lacks else next(reversed(done.stderr.strip().splitlines()), 'unknown')
+        return f'Everything else works, but live wallpapers need more packages. If you want them, install these and then run this installer again:\n\n{how}\n\n({reason})'
+    AUTOSTART.parent.mkdir(parents=True, exist_ok=True)
+    AUTOSTART.write_text(f'[Desktop Entry]\nType=Application\nName=Live wallpaper\nNoDisplay=true\nOnlyShowIn=Denial;\nExec=python3 "{tools}/bin/a52s-live-wallpaper" run\n')
+    return ''
 
 
 def missing():
@@ -146,12 +176,7 @@ def missing():
     done = subprocess.run([sys.executable, '-c', PROBE], capture_output=True, text=True)
     if not done.returncode:
         return ''
-    try:
-        system = platform.freedesktop_os_release()
-    except OSError:
-        system = {}
-    names = [system.get('ID', ''), *system.get('ID_LIKE', '').split()]
-    how = next((PACKAGES[n] for n in names if n in PACKAGES), 'Python with GObject (GTK 4, libadwaita 1.5), cairo, numpy and Pillow')
+    how = here(PACKAGES) or 'Python with GObject (GTK 4, libadwaita 1.5), cairo, numpy and Pillow'
     reason = next(reversed(done.stderr.strip().splitlines()), 'unknown')
     return f'Theme Studio and Theme Engine cannot open yet, some packages are missing. Please install:\n\n{how}\n\n({reason})'
 
@@ -218,6 +243,10 @@ def remove(say=print):
         raise
     for file in ENTRIES:
         (DATA / 'applications' / file).unlink(missing_ok=True)
+    if AUTOSTART.exists():
+        subprocess.run([sys.executable, HOME / 'package/files/bin/a52s-live-wallpaper', 'off'], capture_output=True)
+        subprocess.run(['pkill', '-f', f'{HOME}/package/files/bin/a52s-live-wallpaper run$'])
+        AUTOSTART.unlink()
     shutil.rmtree(HOME)
     say('Removed. Your themes are still in ~/.config/denial, in case you come back')
 
