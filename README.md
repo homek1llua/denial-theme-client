@@ -8,12 +8,22 @@ fingerprint marks, a music visualizer and icon styles for [Denial](https://githu
 Run it as your normal user, inside Denial. It takes a few minutes. Afterwards the apps **Theme Studio** (choose a look) and
 **Theme Engine** (turn it off, on, or remove it) are in your launcher.
 
-**Early version:** tested on one phone so far, a Galaxy A52s with Arch Linux ARM and Denial 0.7.7. Please report what happens
+**Early version:** tested on a Galaxy A52s (Arch Linux ARM, Denial 0.7.7); the desktop part also runs on a Pixel 7 Pro. Please report what happens
 on yours.
 
-Needs `denial-plugin-manager`, `patch` and Python 3. Theme Studio also needs python-gobject, libadwaita, python-cairo,
-python-numpy and python-pillow. No root: it builds a changed copy of Denial's desktop in `~/.local/share/theme-engine`
-with Denial's own plugin manager.
+Needs `denial-plugin-manager`, `patch` and Python 3; the install needs no root. The two apps also need some GTK packages:
+
+| System | Command |
+|---|---|
+| Arch | `sudo pacman -S --needed python-gobject gtk4 libadwaita python-cairo python-numpy python-pillow adwaita-icon-theme librsvg` |
+| Debian, Ubuntu | `sudo apt install python3-gi python3-gi-cairo gir1.2-gtk-4.0 gir1.2-adw-1 python3-numpy python3-pil adwaita-icon-theme librsvg2-common` |
+| Fedora | `sudo dnf install python3-gobject gtk4 libadwaita python3-cairo python3-numpy python3-pillow adwaita-icon-theme librsvg2` |
+| Alpine | `sudo apk add py3-gobject3 py3-cairo gtk4.0 libadwaita py3-numpy py3-pillow adwaita-icon-theme librsvg` |
+
+**An app does not open?** Install the packages above, then run the install command again. If it still fails, the message on
+the screen and `~/.cache/theme-engine.log` say why; please send that.
+
+It builds a changed copy of Denial's desktop in `~/.local/share/theme-engine` with Denial's own plugin manager.
 
 From a terminal, the command is `~/.local/share/theme-engine/package/theme-engine`:
 

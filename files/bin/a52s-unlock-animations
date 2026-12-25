@@ -280,6 +280,11 @@ class App(Adw.Application):
         return clean(d, CLOCK)
 
     def do_activate(self):
+        try: self.build()
+        except Exception:  # GTK would go on without a window
+            import traceback; traceback.print_exc(); os._exit(1)
+
+    def build(self):
         if self.get_active_window(): return self.get_active_window().present()
         Adw.StyleManager.get_default().set_color_scheme(Adw.ColorScheme.PREFER_DARK)
         self.s, self.saved, self.shade = read(); self.clock = self.read_clock(); self.isle = clean(load(ISLAND_FILE), ISLAND); self.busy = False; self.t0 = time.monotonic()
@@ -1091,4 +1096,4 @@ class App(Adw.Application):
     def draw(self, area, c, w, h): paint(c, w, self.s, ((time.monotonic() - self.t0) * 1000) % (self.s['ms'] + 1500) - 350)
 
 
-App().run()
+sys.exit(App().run())

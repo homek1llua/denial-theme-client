@@ -67,4 +67,15 @@ assert 'Nothing was changed' in run('install', ok=False, program=own) and now() 
 file.write_text(text)
 run('remove', program=own)
 assert now() == start and not home.exists() and not list((base / 'data/applications').iterdir())
+
+# a failure to open is shown, with the reason and the command to fix it
+(fake / 'zenity').write_text(f'#!/bin/sh\nprintf "%s\\n" "$@" > {base}/shown\n')
+(fake / 'zenity').chmod(0o755)
+(base / 'none').mkdir()
+(base / 'none/gi.py').write_text('raise ModuleNotFoundError("No module named \'gi\'")\n')
+env |= {'PYTHONPATH': str(base / 'none'), 'XDG_CACHE_HOME': str(base / 'cache')}
+for name in ('studio', 'window'):
+    run('launch', name, ok=False)
+    assert "No module named 'gi'" in (base / 'shown').read_text() and 'install' in (base / 'shown').read_text()
+    (base / 'shown').unlink()
 print('ok')

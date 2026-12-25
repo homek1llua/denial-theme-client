@@ -9,15 +9,26 @@ theme-engine status
 
 Nothing outside your home folder is changed and no root is needed: Denial's own plugin manager builds a changed copy of
 its desktop, and keeps the running one whenever that fails."""
-import fcntl, json, os, shutil, subprocess, sys, tempfile
+import fcntl, json, os, platform, shutil, subprocess, sys, tempfile, traceback
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 DATA = Path(os.environ.get('XDG_DATA_HOME') or Path.home() / '.local/share')
 HOME = DATA / 'theme-engine'
 STATE = HOME / 'state.json'
-ENTRIES = {'org.themeengine.Installer.desktop': ('Theme Engine', 'Turn the theme engine on, off or remove it', '{home}/package/theme-engine'),
-           'org.themeengine.Studio.desktop': ('Theme Studio', 'Icons, colours, fingerprint, battery and animations', '{home}/package/files/bin/a52s-unlock-animations')}
+ENTRIES = {'org.themeengine.Installer.desktop': ('Theme Engine', 'Turn the theme engine on, off or remove it', 'window'),
+           'org.themeengine.Studio.desktop': ('Theme Studio', 'Icons, colours, fingerprint, battery and animations', 'studio')}
+LOG = Path(os.environ.get('XDG_CACHE_HOME') or Path.home() / '.cache') / 'theme-engine.log'
+# what the two apps need, in a process of its own: a broken library can take Python down with it
+PROBE = '''import gi, cairo, numpy, PIL
+gi.require_version("Gtk", "4.0"); gi.require_version("Adw", "1")
+from gi.repository import Adw, Gtk, PangoCairo, GdkPixbuf
+gi.require_foreign("cairo")
+assert Adw.MINOR_VERSION >= 5, "libadwaita 1.5 or newer is needed"'''
+PACKAGES = {'arch': 'sudo pacman -S --needed python-gobject gtk4 libadwaita python-cairo python-numpy python-pillow adwaita-icon-theme librsvg',
+            'debian': 'sudo apt install python3-gi python3-gi-cairo gir1.2-gtk-4.0 gir1.2-adw-1 python3-numpy python3-pil adwaita-icon-theme librsvg2-common',
+            'fedora': 'sudo dnf install python3-gobject gtk4 libadwaita python3-cairo python3-numpy python3-pillow adwaita-icon-theme librsvg2',
+            'alpine': 'sudo apk add py3-gobject3 py3-cairo gtk4.0 libadwaita py3-numpy py3-pillow adwaita-icon-theme librsvg'}
 # in the order in which one may need the other
 STOCK = ['denial_clock', 'denial_launcher', 'denial_top_bar', 'denial_pets', 'denial_desktop']
 OURS = [*STOCK, 'denial_lock_studio']
@@ -124,12 +135,44 @@ def install(say=print):
     STATE.write_text(json.dumps(state() | {'version': version()}))
     entries()
     say('Done. Open Theme Studio to choose a look')
-    if shutil.which('a52s-unlock-animations'):
-        return
+    if why := missing():
+        say(why)
+
+
+def missing():
+    """What the apps still need, as a text for the user, or nothing."""
+    done = subprocess.run([sys.executable, '-c', PROBE], capture_output=True, text=True)
+    if not done.returncode:
+        return ''
     try:
-        import gi, numpy, PIL, cairo  # noqa: F401
-    except ImportError as error:
-        say(f'Theme Studio still needs a Python package: {error.name}. On Arch: python-gobject libadwaita python-cairo python-numpy python-pillow')
+        system = platform.freedesktop_os_release()
+    except OSError:
+        system = {}
+    names = [system.get('ID', ''), *system.get('ID_LIKE', '').split()]
+    how = next((PACKAGES[n] for n in names if n in PACKAGES), 'Python with GObject (GTK 4, libadwaita 1.5), cairo, numpy and Pillow')
+    reason = next(reversed(done.stderr.strip().splitlines()), 'unknown')
+    return f'Theme Studio and Theme Engine cannot open yet, some packages are missing. Please install:\n\n{how}\n\n({reason})'
+
+
+def launch(name):
+    """Opens an app from the launcher, where nobody sees an error, so every failure gets a message."""
+    why = missing()
+    if not why:
+        app = [HERE / 'files/bin/a52s-unlock-animations'] if name == 'studio' else [HERE / 'theme-engine']
+        path = f'{HERE}/files/bin:' + os.environ.get('PATH', '/usr/local/bin:/usr/bin')
+        LOG.parent.mkdir(parents=True, exist_ok=True)
+        with LOG.open('w') as log:
+            code = subprocess.run([sys.executable, *app], env=os.environ | {'PATH': path}, stdout=log, stderr=log).returncode
+        said = LOG.read_text(errors='replace').strip()
+        if code in (0, -9, -15):  # closed, or ended by somebody
+            return
+        why = f'The app stopped with an error ({code}). Details are in {LOG}:\n\n' + '\n'.join(said.splitlines()[-6:])
+    print(why, file=sys.stderr)
+    if shutil.which('zenity'):
+        subprocess.run(['zenity', '--error', '--no-markup', '--title=Theme Engine', '--width=340', f'--text={why}'])
+    elif shutil.which('notify-send'):
+        subprocess.run(['notify-send', 'Theme Engine', why])
+    raise SystemExit(1)
 
 
 def entries():
@@ -138,9 +181,8 @@ def entries():
     for file, (name, comment, run) in ENTRIES.items():
         if 'Studio' in name and shutil.which('a52s-unlock-animations'):
             continue  # this device has it already
-        run = run.format(home=HOME)
         (folder / file).write_text(f'[Desktop Entry]\nType=Application\nName={name}\nComment={comment}\nCategories=Settings;\nIcon={HOME}/package/files/icon.png\n'
-                                   f'Exec=env "PATH={HOME}/package/files/bin:/usr/local/bin:/usr/bin" "{run}"\n')
+                                   f'Exec="{HOME}/package/theme-engine" launch {run}\n')
 
 
 def off(say=print):
@@ -257,8 +299,15 @@ def window():
         refresh()
         win.present()
     app = Adw.Application(application_id='org.themeengine.Installer')
-    app.connect('activate', start)
-    app.run([])
+
+    def activate(app):
+        try:
+            start(app)
+        except Exception:  # GTK would go on without a window
+            traceback.print_exc()
+            os._exit(1)
+    app.connect('activate', activate)
+    sys.exit(app.run([]))
 
 
 def only_one():
@@ -272,6 +321,9 @@ def only_one():
 
 if __name__ == '__main__':
     command = sys.argv[1] if len(sys.argv) > 1 else 'window'
+    if sys.argv[1:] in (['launch', 'window'], ['launch', 'studio']):
+        launch(sys.argv[2])
+        sys.exit()
     if len(sys.argv) > 2 or command not in ('window', 'install', 'off', 'on', 'remove', 'status'):
         sys.exit(__doc__)
     try:
