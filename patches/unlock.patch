@@ -1,0 +1,696 @@
+--- a/plugins/denial_desktop/lib/src/widgets/app_flight_layer.dart
++++ b/plugins/denial_desktop/lib/src/widgets/app_flight_layer.dart
+@@ -12,7 +12,7 @@ import 'package:denial_flutter_sdk/applications.dart'
+ import 'package:denial_flutter_sdk/localization.dart';
+ import 'package:denial_flutter_sdk/models.dart';
+ import 'package:denial_flutter_sdk/motion.dart'
+-    show RectCenterSizeConverter, ShellSprings;
++    show Motion, RectCenterSizeConverter, ShellSprings;
+ import 'package:denial_flutter_sdk/rendering.dart';
+ import 'package:denial_flutter_sdk/shell_theme.dart';
+ 
+@@ -26,6 +26,7 @@ import '../state/mobile_split_state.dart';
+ import '../state/phone_desk.dart';
+ import '../state/reference_shell_controller.dart';
+ import '../state/reference_shell_metrics.dart';
++import 'look.dart';
+ import 'overview/overview_geometry.dart';
+ 
+ enum _Heading { open, home }
+@@ -82,7 +83,6 @@ class _AppFlightLayerState extends ConsumerState<AppFlightLayer>
+   bool _started = false;
+   Size _size = Size.zero;
+   EdgeInsets _padding = EdgeInsets.zero;
+-  double _windowRadius = 0;
+ 
+   Rect get _full => Offset.zero & _size;
+ 
+@@ -99,6 +99,7 @@ class _AppFlightLayerState extends ConsumerState<AppFlightLayer>
+   @override
+   void initState() {
+     super.initState();
++    ShellLook.follow();
+     _drag.addListener(_dragged);
+     _shell.deck.recall.addListener(_recalled);
+     _shell.deck.presenting.addListener(_deckMoved);
+@@ -125,7 +126,6 @@ class _AppFlightLayerState extends ConsumerState<AppFlightLayer>
+   void didChangeDependencies() {
+     super.didChangeDependencies();
+     _padding = MediaQuery.paddingOf(context);
+-    _windowRadius = context.shellTheme.windowRadius;
+     final size = MediaQuery.sizeOf(context);
+     if (size != _size) {
+       _size = size;
+@@ -231,14 +231,16 @@ class _AppFlightLayerState extends ConsumerState<AppFlightLayer>
+ 
+   _Flight _launch(AppLaunchRequest request) {
+     final source = request.sourceRect;
+-    final icon = source == null ? null : _toLocal(source);
+-    final anchor = icon ?? _launchCardRect();
++    final from = ShellLook.now.value.appFrom;
++    final icon = source == null || from != 'icon' ? null : _toLocal(source);
++    final anchor =
++        icon ?? (from == 'below' ? _belowRect() : _launchCardRect());
+     final item = _homeItem(request.sourceItemId);
+     final flight = _Flight(
+       vsync: this,
+       requestId: request.requestId,
+       label: request.appName,
+-      itemId: request.sourceItemId,
++      itemId: from == 'icon' ? request.sourceItemId : null,
+       anchor: anchor,
+       hasIcon: icon != null,
+       placeholder: request.targetObjectId == null,
+@@ -271,6 +273,10 @@ class _AppFlightLayerState extends ConsumerState<AppFlightLayer>
+       flight.handedOver = false;
+       return;
+     }
++    // Apps still closing behind it would now show over the live app.
++    for (final other in [..._flights]) {
++      if (other.heading == _Heading.home && other != flight) _land(other);
++    }
+     // Lands it, or leaves the glass fading over the live app.
+     flight.rect.value = _full;
+     _rebuild();
+@@ -322,14 +328,15 @@ class _AppFlightLayerState extends ConsumerState<AppFlightLayer>
+         _land(flight, notify: false);
+       }
+     }
+-    final target = _locator.iconFor(window);
++    final from = ShellLook.now.value.appFrom;
++    final target = from == 'icon' ? _locator.iconFor(window) : null;
+     final icon = target == null ? null : _toLocal(target.rect);
+     final flight = _Flight(
+       vsync: this,
+       requestId: null,
+       label: null,
+       itemId: target?.item.id,
+-      anchor: icon ?? _homeCardRect(rect),
++      anchor: icon ?? (from == 'below' ? _belowRect() : _homeCardRect(rect)),
+       hasIcon: icon != null,
+       placeholder: false,
+       icon: target == null
+@@ -418,12 +425,20 @@ class _AppFlightLayerState extends ConsumerState<AppFlightLayer>
+   /// Points [flight]'s spring at the screen or at its icon. The spring keeps
+   /// its velocity unless [velocity] replaces it.
+   void _head(_Flight flight, _Heading heading, {List<double>? velocity}) {
++    final look = ShellLook.now.value;
+     flight
+       ..heading = heading
+       ..grabbed = false
+       ..rect.motion = heading == _Heading.open
+-          ? ShellSprings.appOpen
+-          : ShellSprings.appClose;
++          ? motor.CupertinoMotion(
++              duration: Motion.scaled(Duration(milliseconds: look.openMs)),
++              bounce: look.bounce,
++            )
++          : motor.CupertinoMotion(
++              duration: Duration(milliseconds: look.closeMs),
++              // Its icon visibly absorbs the landing.
++              bounce: math.min(0.6, look.bounce * 2),
++            );
+     flight.rect.animateTo(
+       heading == _Heading.open ? _full : flight.anchor,
+       withVelocity: velocity == null ? null : _velocityRect(velocity),
+@@ -484,6 +499,7 @@ class _AppFlightLayerState extends ConsumerState<AppFlightLayer>
+         : ((rect.width - anchor) / (full.width - anchor)).clamp(0.0, 1.0);
+     flight.grown = grown;
+     _syncLaunchGrowth();
++    final look = ShellLook.now.value;
+     // Corners round from the screen's to a card's, as in recents, then to
+     // an icon's.
+     final cardWidth = _card.width;
+@@ -495,7 +511,7 @@ class _AppFlightLayerState extends ConsumerState<AppFlightLayer>
+           );
+     final radius = lerpDouble(
+       rect.shortestSide * HomeTileMetrics.iconRadiusFraction,
+-      _windowRadius * carded,
++      lerpDouble(look.screenRadius, look.cardRadius, carded)!,
+       _ease(grown / 0.3),
+     )!;
+     final ready = flight.ready.value.clamp(0.0, 1.0);
+@@ -604,6 +620,14 @@ class _AppFlightLayerState extends ConsumerState<AppFlightLayer>
+     );
+   }
+ 
++  /// Just under the screen, for apps that slide up into it.
++  Rect _belowRect() => Rect.fromLTWH(
++    _size.width * 0.08,
++    _size.height + 8,
++    _size.width * 0.84,
++    _size.height * 0.84,
++  );
++
+   /// With no icon on screen an app shrinks toward the middle of home.
+   Rect _homeCardRect(Rect from) {
+     const width = 120.0;
+--- /dev/null
++++ b/plugins/denial_desktop/lib/src/widgets/unlock_flight.dart
+@@ -0,0 +1,516 @@
++import 'dart:async';
++import 'dart:convert';
++import 'dart:io';
++import 'dart:math' as math;
++
++import 'package:denial_flutter_sdk/motion.dart' show Motion;
++import 'package:flutter/rendering.dart';
++import 'package:flutter/scheduler.dart';
++import 'package:flutter/widgets.dart';
++
++/// How home comes in after an unlock, as the Unlock Animations app writes it
++/// to `$XDG_CONFIG_HOME/denial/unlock-animation.json` under `active`.
++///
++/// The app's preview repeats [unlockFlightPose]; keep the two in step.
++@immutable
++class UnlockStyle {
++  const UnlockStyle({
++    this.start = 'point',
++    this.x = 0.5,
++    this.y = 0.891,
++    this.order = 'near',
++    this.path = 'arc',
++    this.lockExit = 'up',
++    this.widgetsDrop = true,
++    this.fade = false,
++    this.ms = 950,
++    this.stagger = 0.55,
++    this.bounce = 0.5,
++    this.arc = 0.27,
++    this.spin = -52,
++    this.flip = 0,
++    this.size = 0.15,
++  });
++
++  /// Where icons start: at the `point` [x], [y], `above`, `below`, `left` or
++  /// `right` of the screen, `outside` it all around, anywhere (`scatter`), in
++  /// their own `place`, or spread and blown up from its middle by [size], as if
++  /// seen from close by (`zoom`).
++  final String start;
++  final double x, y;
++
++  /// Which land first: `near`, `far`, `middle`, `top`, `bottom` or `random`.
++  final String order;
++
++  /// How they get there: `arc`, `spiral`, `wave`, `bounce` or `glitch`, as
++  /// strongly as [arc] says.
++  final String path;
++
++  /// How the lock screen leaves: `up`, `down`, `left`, `right`, `glide` (up,
++  /// but its wallpaper stays and fades), `shrink`, `swirl` or `fall`.
++  final String lockExit;
++  final bool widgetsDrop, fade;
++  final double ms, stagger, bounce, arc, spin, flip, size;
++
++  static UnlockStyle fromJson(Object? json) {
++    if (json is! Map) return const UnlockStyle();
++    const d = UnlockStyle();
++    double n(String key, double min, double max, double fallback) =>
++        switch (json[key]) {
++          final num v when v.isFinite => v.toDouble().clamp(min, max),
++          _ => fallback,
++        };
++    String s(String key, String fallback) =>
++        json[key] is String ? json[key] as String : fallback;
++    return UnlockStyle(
++      start: s('start', d.start),
++      x: n('x', 0, 1, d.x),
++      y: n('y', 0, 1, d.y),
++      order: s('order', d.order),
++      path: s('path', d.path),
++      lockExit: s('lockExit', d.lockExit),
++      widgetsDrop: json['widgetsDrop'] != false,
++      fade: json['fade'] == true,
++      ms: n('ms', 200, 3000, d.ms),
++      stagger: n('stagger', 0, 1, d.stagger),
++      bounce: n('bounce', 0, 1, d.bounce),
++      arc: n('arc', -1, 1, d.arc),
++      spin: n('spin', -720, 720, d.spin),
++      flip: n('flip', -1080, 1080, d.flip),
++      size: n('size', 0, 4, d.size),
++    );
++  }
++
++  /// How far the lock screen has left, in screens, at [slide] 0 to 1.
++  Offset lockOffset(double slide) => switch (lockExit) {
++    'down' => Offset(0, slide),
++    'left' => Offset(-slide, 0),
++    'right' => Offset(slide, 0),
++    'shrink' || 'swirl' => Offset.zero,
++    'fall' => Offset(0, 1.3 * slide * slide),
++    _ => Offset(0, -slide),
++  };
++
++  Alignment get lockPivot => switch (lockExit) {
++    // The fingerprint sensor.
++    'shrink' => const Alignment(0, 0.782),
++    'fall' => Alignment.bottomLeft,
++    _ => Alignment.center,
++  };
++
++  Matrix4 lockTransform(double slide) => switch (lockExit) {
++    'shrink' => Matrix4.diagonal3Values(1 - slide, 1 - slide, 1),
++    'swirl' =>
++      Matrix4.rotationZ(6 * slide)..scaleByDouble(1 - slide, 1 - slide, 1, 1),
++    'fall' => Matrix4.rotationZ(0.5 * slide),
++    _ => Matrix4.identity(),
++  };
++}
++
++abstract final class UnlockFlight {
++  static var style = const UnlockStyle();
++
++  /// The icons also make way for the shade.
++  static var withShade = true;
++
++  /// 0 at the unlock, 1 once everything has landed.
++  static final progress = ValueNotifier<double>(1);
++
++  /// True from the lock until the icons have landed: each tile then keeps a
++  /// layer of its own, built while nobody sees it.
++  static final prepared = ValueNotifier<bool>(false);
++
++  /// Reads the chosen animation; an unreadable one keeps the last.
++  static void load() {
++    final env = Platform.environment;
++    final config = env['XDG_CONFIG_HOME'] ?? '${env['HOME']}/.config';
++    try {
++      final file = File('$config/denial/unlock-animation.json');
++      final json = jsonDecode(file.readAsStringSync());
++      if (json is! Map) return;
++      style = UnlockStyle.fromJson(json['active']);
++      withShade = json['shade'] != false;
++    } on FileSystemException {
++      // None chosen yet.
++    } on FormatException {
++      // Being written.
++    }
++  }
++}
++
++/// Flies [child] in with [UnlockFlight]; at rest it is just [child].
++class UnlockFlyingTile extends StatelessWidget {
++  const UnlockFlyingTile({super.key, required this.drop, required this.child});
++
++  /// The clock or a widget, which may fall from above instead.
++  final bool drop;
++  final Widget child;
++
++  @override
++  Widget build(BuildContext context) => _Flight(
++    drop: drop,
++    screen: MediaQuery.sizeOf(context),
++    child: _FlightLayer(child: child),
++  );
++}
++
++/// Gives a tile a layer of its own while [UnlockFlight.prepared], without
++/// rebuilding it: a flight can start under the finger.
++class _FlightLayer extends SingleChildRenderObjectWidget {
++  const _FlightLayer({super.child});
++
++  @override
++  RenderObject createRenderObject(BuildContext context) => _RenderFlightLayer();
++}
++
++class _RenderFlightLayer extends RenderProxyBox {
++  bool _own = UnlockFlight.prepared.value;
++
++  @override
++  bool get isRepaintBoundary => _own;
++
++  void _follow() {
++    if (_own == UnlockFlight.prepared.value) return;
++    _own = !_own;
++    markNeedsCompositingBitsUpdate();
++    markNeedsPaint();
++  }
++
++  @override
++  void attach(PipelineOwner owner) {
++    super.attach(owner);
++    UnlockFlight.prepared.addListener(_follow);
++    _follow();
++  }
++
++  @override
++  void detach() {
++    UnlockFlight.prepared.removeListener(_follow);
++    super.detach();
++  }
++}
++
++/// Sends the icons off as the shade comes down over home, back along their
++/// way in, and flies them in again as it leaves. They keep to the finger, but
++/// no faster than the animation itself: a flick plays it whole.
++class ShadeFlight extends StatefulWidget {
++  const ShadeFlight({
++    super.key,
++    required this.shade,
++    required this.home,
++    required this.locked,
++    required this.child,
++  });
++
++  final Animation<double> shade;
++
++  /// Home, not an app, is what the shade covers.
++  final bool home;
++  final bool locked;
++  final Widget child;
++
++  @override
++  State<ShadeFlight> createState() => _ShadeFlightState();
++}
++
++class _ShadeFlightState extends State<ShadeFlight>
++    with SingleTickerProviderStateMixin {
++  late final Ticker _ticker = createTicker(_tick);
++  var _flying = false;
++  var _at = 1.0;
++  var _last = Duration.zero;
++
++  @override
++  void initState() {
++    super.initState();
++    widget.shade.addListener(_moved);
++  }
++
++  @override
++  void didUpdateWidget(covariant ShadeFlight oldWidget) {
++    super.didUpdateWidget(oldWidget);
++    if (!identical(oldWidget.shade, widget.shade)) {
++      oldWidget.shade.removeListener(_moved);
++      widget.shade.addListener(_moved);
++    }
++    if (_flying && (widget.locked || !widget.home)) _run();
++  }
++
++  @override
++  void dispose() {
++    widget.shade.removeListener(_moved);
++    _ticker.dispose();
++    super.dispose();
++  }
++
++  void _moved() {
++    if (!_flying) {
++      if (widget.shade.value <= 0 ||
++          !widget.home ||
++          widget.locked ||
++          UnlockFlight.progress.value < 1 ||
++          MediaQuery.disableAnimationsOf(context)) {
++        return;
++      }
++      // The app may have changed it since the last lock.
++      UnlockFlight.load();
++      if (!UnlockFlight.withShade) return;
++      _flying = true;
++      _at = 1;
++      UnlockFlight.prepared.value = true;
++    }
++    _run();
++  }
++
++  void _run() {
++    if (_ticker.isActive) return;
++    _last = Duration.zero;
++    unawaited(_ticker.start());
++  }
++
++  void _tick(Duration elapsed) {
++    final seconds = (elapsed - _last).inMicroseconds / 1e6;
++    _last = elapsed;
++    if (widget.locked) return _land(prepared: true);
++    if (!widget.home) return _land();
++    final target = (1 - widget.shade.value / 0.6).clamp(0.0, 1.0);
++    final length = Motion.scaled(
++      Duration(milliseconds: UnlockFlight.style.ms.round()),
++    ).inMicroseconds / 1e6;
++    final step = length <= 0 ? 1.0 : seconds / length;
++    // Off twice as fast as in, so they are gone before the glass is down.
++    _at = target < _at
++        ? math.max(target, _at - 2 * step)
++        : math.min(target, _at + step);
++    if (_at == 1 && widget.shade.value <= 0) return _land();
++    UnlockFlight.progress.value = _at;
++    if (_at == target) _ticker.stop();
++  }
++
++  void _land({bool prepared = false}) {
++    _ticker.stop();
++    _flying = false;
++    UnlockFlight.progress.value = 1;
++    UnlockFlight.prepared.value = prepared;
++  }
++
++  @override
++  Widget build(BuildContext context) => widget.child;
++}
++
++class _Flight extends SingleChildRenderObjectWidget {
++  const _Flight({required this.drop, required this.screen, super.child});
++
++  final bool drop;
++  final Size screen;
++
++  @override
++  RenderObject createRenderObject(BuildContext context) =>
++      _RenderFlight(drop, screen);
++
++  @override
++  void updateRenderObject(BuildContext context, _RenderFlight renderObject) {
++    renderObject
++      ..drop = drop
++      ..screen = screen
++      ..markNeedsPaint();
++  }
++}
++
++typedef UnlockPose = ({
++  Offset move,
++  double scale,
++
++  /// Its width against its height, while it flips over.
++  double width,
++  double angle,
++  double opacity,
++});
++
++/// Where a tile is at [progress], relative to its place; null before it
++/// appears. [center] is its resting centre on the [screen].
++UnlockPose? unlockFlightPose(
++  UnlockStyle s, {
++  required double progress,
++  required bool drop,
++  required Offset center,
++  required Size size,
++  required Size screen,
++}) {
++  final w = screen.width, h = screen.height;
++  double chance(double salt) {
++    final v = math.sin(center.dx * 12.9898 + center.dy * 78.233 + salt) * 43758;
++    return v - v.floorToDouble();
++  }
++
++  final falls = drop && s.widgetsDrop;
++  final middle = Offset(w / 2, h / 2);
++  final Offset from;
++  if (falls) {
++    from = Offset(center.dx, -size.height / 2 - 24);
++  } else {
++    from = switch (s.start) {
++      'above' => Offset(center.dx, -size.height),
++      'below' => Offset(center.dx, h + size.height),
++      'left' => Offset(-size.width, center.dy),
++      'right' => Offset(w + size.width, center.dy),
++      'outside' => () {
++        final out = center - middle;
++        final far = out.distance;
++        return center +
++            (far < 1 ? const Offset(0, -1) : out / far) * (0.75 * h);
++      }(),
++      'scatter' => Offset(chance(1) * w, chance(2) * h),
++      'place' => center,
++      'zoom' => middle + (center - middle) * s.size,
++      _ => Offset(s.x * w, s.y * h),
++    };
++  }
++  final way = center - from;
++  final near = (way.distance / h).clamp(0.0, 1.0);
++  final turn = switch (s.order) {
++    'far' => 1 - near,
++    'middle' => ((center - middle).distance / (0.5 * h)).clamp(0.0, 1.0),
++    'top' => (center.dy / h).clamp(0.0, 1.0),
++    'bottom' => 1 - (center.dy / h).clamp(0.0, 1.0),
++    'random' => chance(3),
++    _ => near,
++  };
++  // Tiles leave one after another and all have the same time in the air.
++  final spread = 0.6 * s.stagger;
++  final t = ((progress - spread * (falls ? 0.5 : turn)) / (1 - spread)).clamp(
++    0.0,
++    1.0,
++  );
++  if (t <= 0) return null;
++  final u = t - 1;
++  // Eases out past the place and back onto it.
++  double land(double over) => 1 + (over + 1) * u * u * u + over * u * u;
++  var opacity = s.fade ? math.min(1.0, t * 2.5) : 1.0;
++  if (falls) {
++    return (
++      move: way * (land(1.5 * s.bounce) - 1),
++      scale: 1,
++      width: 1,
++      angle: 0,
++      opacity: opacity,
++    );
++  }
++  final side = way.dx < 0 ? -1.0 : 1.0;
++  final landed = s.path == 'bounce'
++      ? Curves.bounceOut.transform(t)
++      : land(1.5 * s.bounce);
++  var move = way * (landed - 1);
++  // Seen from close by, place and size shrink as one.
++  var scale =
++      s.size +
++      (1 - s.size) * land((s.start == 'zoom' ? 1.5 : 3.5) * s.bounce);
++  switch (s.path) {
++    case 'spiral':
++      final angle = s.arc * 4 * math.pi * u * u;
++      final cos = math.cos(angle), sin = math.sin(angle);
++      final home = center - middle, at = home + move;
++      move = Offset(at.dx * cos - at.dy * sin, at.dx * sin + at.dy * cos) - home;
++    case 'wave':
++      final along = way.distance < 1 ? const Offset(0, 1) : way / way.distance;
++      final sway = 0.35 * w * s.arc * math.sin(4 * math.pi * t) * (1 - t);
++      move += Offset(-along.dy, along.dx) * sway;
++    case 'glitch' when t < 0.85:
++      final step = (t * 14).floorToDouble();
++      move += Offset(
++        (chance(step + 10) - 0.5) * w * s.arc,
++        (chance(step + 30) - 0.5) * 0.3 * h * s.arc,
++      );
++      scale *= 0.7 + 0.8 * chance(step + 70);
++      if (chance(step + 50) < 0.25) opacity = 0;
++    case 'arc':
++      final bow = 0.6 * s.arc * side * math.sin(math.pi * t) * (1 - t);
++      move += Offset(-way.dy, way.dx) * bow;
++  }
++  final over = math.cos(s.flip * math.pi / 180 * u * u);
++  return (
++    move: move,
++    scale: math.max(0.0, scale),
++    width: over.abs() < 0.02 ? 0.02 : over,
++    angle: s.spin * math.pi / 180 * side * u * u,
++    opacity: opacity,
++  );
++}
++
++class _RenderFlight extends RenderProxyBox {
++  _RenderFlight(this.drop, this.screen);
++
++  bool drop;
++  Size screen;
++  Matrix4? _shown;
++  final _fade = LayerHandle<OpacityLayer>();
++
++  @override
++  bool get alwaysNeedsCompositing => child != null;
++
++  @override
++  void attach(PipelineOwner owner) {
++    super.attach(owner);
++    UnlockFlight.progress.addListener(markNeedsPaint);
++  }
++
++  @override
++  void detach() {
++    UnlockFlight.progress.removeListener(markNeedsPaint);
++    super.detach();
++  }
++
++  @override
++  void dispose() {
++    _fade.layer = null;
++    super.dispose();
++  }
++
++  @override
++  void applyPaintTransform(RenderBox child, Matrix4 transform) {
++    if (_shown case final shown?) transform.multiply(shown);
++  }
++
++  @override
++  void paint(PaintingContext context, Offset offset) {
++    final progress = UnlockFlight.progress.value;
++    final center = localToGlobal(size.center(Offset.zero));
++    final pose = progress >= 1
++        ? null
++        : unlockFlightPose(
++            UnlockFlight.style,
++            progress: progress,
++            drop: drop,
++            center: center,
++            size: size,
++            screen: screen,
++          );
++    if (pose == null || pose.opacity >= 1) _fade.layer = null;
++    if (pose == null || center.dx < 0 || center.dx > screen.width) {
++      _shown = null;
++      layer = null;
++      // Hidden before it sets off and on the other home pages.
++      if (progress >= 1) super.paint(context, offset);
++      return;
++    }
++    final middle = size.center(Offset.zero);
++    _shown =
++        Matrix4.translationValues(
++            middle.dx + pose.move.dx,
++            middle.dy + pose.move.dy,
++            0,
++          )
++          ..rotateZ(pose.angle)
++          ..scaleByDouble(pose.scale * pose.width, pose.scale, 1, 1)
++          ..translateByDouble(-middle.dx, -middle.dy, 0, 1);
++    layer = context.pushTransform(true, offset, _shown!, (context, offset) {
++      if (pose.opacity >= 1) return super.paint(context, offset);
++      _fade.layer = context.pushOpacity(
++        offset,
++        (pose.opacity * 255).round(),
++        super.paint,
++        oldLayer: _fade.layer,
++      );
++    }, oldLayer: layer as TransformLayer?);
++  }
++}
+new file mode 100644
+--- /dev/null
++++ b/plugins/denial_desktop/test/unlock_flight_test.dart
+@@ -0,0 +1,25 @@
++import 'dart:ui';
++
++import 'package:denial_desktop/src/widgets/unlock_flight.dart';
++import 'package:flutter_test/flutter_test.dart';
++
++void main() {
++  test('every start and order lands each tile exactly in place', () {
++    for (final start in ['point', 'above', 'below', 'left', 'right', 'outside', 'scatter', 'place', 'zoom']) {
++      for (final order in ['near', 'far', 'middle', 'top', 'bottom', 'random']) {
++        for (final path in ['arc', 'spiral', 'wave', 'bounce', 'glitch']) {
++        for (final drop in [false, true]) {
++          final style = UnlockStyle.fromJson({'start': start, 'order': order, 'path': path, 'flip': 900, 'stagger': 9, 'bounce': 1, 'ms': 'x'});
++          expect(style.stagger, 1);
++          expect(style.ms, 950);
++          UnlockPose? at(double p) => unlockFlightPose(style,
++              progress: p, drop: drop, center: const Offset(60, 300), size: const Size(90, 100), screen: const Size(432, 960));
++          expect(at(0), isNull);
++          final end = at(1)!;
++          expect(end.move.distance + (end.scale - 1).abs() + (end.width - 1).abs() + end.angle.abs(), lessThan(1e-9));
++        }
++        }
++      }
++    }
++  });
++}
+new file mode 100644

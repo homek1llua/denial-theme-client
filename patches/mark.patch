@@ -1,0 +1,571 @@
+--- a/plugins/denial_desktop/lib/src/widgets/fingerprint_mark.dart
++++ b/plugins/denial_desktop/lib/src/widgets/fingerprint_mark.dart
+@@ -1,3 +1,6 @@
++import 'dart:async';
++import 'dart:math' as math;
++
+ import 'package:material_ui/material_ui.dart' show Icons;
+ import 'package:flutter/widgets.dart';
+ import 'package:flutter_riverpod/flutter_riverpod.dart';
+@@ -5,6 +8,11 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
+ import 'package:denial_flutter_sdk/state.dart';
+ import 'package:denial_flutter_sdk/tokens.dart';
+ import 'package:denial_flutter_sdk/motion.dart';
++import 'package:denial_flutter_sdk/shell_theme.dart';
++
++import '../state/reference_shell_controller.dart';
++import 'look.dart';
++import 'styled_mark.dart';
+ 
+ const double _markOuterRadius = 46.25;
+ const double _markStroke = 8.0;
+@@ -55,21 +63,122 @@ class _FingerprintMarkState extends ConsumerState<FingerprintMark>
+     reverseDuration: Motion.scaled(const Duration(milliseconds: 220)),
+   );
+ 
++  /// The unlock effect, 0 to 1.
++  late final AnimationController _opening = MotionController(
++    vsync: this,
++    value: 1,
++    duration: Motion.scaled(const Duration(milliseconds: 950)),
++  );
++
++  /// Seconds the mark has moved for, at 30 steps a second: it stands on the
++  /// lock screen for as long as the phone lies there.
++  final _seconds = ValueNotifier<double>(0);
++  Timer? _clock;
++  MarkPicture? _picture;
++  String _pictureFile = '';
++
++  /// Shown for a moment after a change in the app.
++  Timer? _demo;
++
+   late final Listenable _repaint = Listenable.merge([
+     _present,
+     _ready,
+     _scanning,
++    _opening,
++    _seconds,
+   ]);
+ 
++  void _lookChanged() {
++    if (!mounted) return;
++    _loadPicture();
++    if (!_shown(ref.read(authenticationProvider)) &&
++        !MediaQuery.disableAnimationsOf(context)) {
++      _demo?.cancel();
++      _present.forward();
++      _ready.value = 1;
++      _demo = Timer(const Duration(milliseconds: 1600), () {
++        if (!mounted) return;
++        _scanning.forward();
++        _demo = Timer(const Duration(milliseconds: 1300), () {
++          _demo = null;
++          if (!mounted) return;
++          _scanning.reverse();
++          if (!_shown(ref.read(authenticationProvider))) _present.reverse();
++          _play();
++        });
++      });
++    }
++    setState(() {});
++    _run();
++  }
++
++  void _loadPicture() {
++    final look = ShellLook.now.value;
++    final file = look.mark == 'image' ? look.markFile : '';
++    if (file == _pictureFile) return;
++    _pictureFile = file;
++    _picture?.dispose();
++    _picture = file.isEmpty ? null : (MarkPicture(file)..addListener(_drew));
++  }
++
++  void _drew() {
++    if (mounted) _seconds.value += 1e-6;
++  }
++
++  /// The unlock effect, for whoever chose one.
++  void _play() {
++    if (ShellLook.now.value.unlock == 'none' &&
++        ShellLook.now.value.markWhen != 'unlock') {
++      return;
++    }
++    if (MediaQuery.disableAnimationsOf(context)) return;
++    _opening.forward(from: 0);
++    _run();
++  }
++
++  /// Moves the mark only while something is there to see it.
++  void _run() {
++    final look = ShellLook.now.value;
++    final seen = _present.value > 0 || _opening.isAnimating;
++    final moves =
++        seen &&
++        TickerMode.valuesOf(context).enabled &&
++        !ref.read(denialBridgeProvider).ambientDisplayActive &&
++        (look.markWhen == 'always' ||
++            _scanning.value > 0 ||
++            _opening.isAnimating);
++    _picture?.playing = moves;
++    if (moves == (_clock != null)) return;
++    _clock?.cancel();
++    _clock = moves
++        ? Timer.periodic(const Duration(milliseconds: 33), (_) {
++            _seconds.value += 0.033;
++            _run();
++          })
++        : null;
++  }
++
+   @override
+   void initState() {
+     super.initState();
++    ShellLook.follow();
++    ShellLook.now.addListener(_lookChanged);
++    WidgetsBinding.instance.addPostFrameCallback((_) {
++      if (!mounted) return;
++      for (final animation in [_present, _scanning, _opening]) {
++        animation.addStatusListener((_) => mounted ? _run() : null);
++      }
++      _loadPicture();
++      _run();
++    });
+     final authentication = ref.read(authenticationProvider);
+     _present.value = _shown(authentication) ? 1.0 : 0.0;
+     _ready.value = authentication.fingerprintAvailable ? 1.0 : 0.0;
+     _scanning.value = authentication.fingerprintScanning ? 1.0 : 0.0;
+   }
+ 
++  static Rect? _lastSensor;
++
+   static bool _shown(AuthenticationState authentication) =>
+       authentication.fingerprintReader && authentication.fingerprintWanted;
+ 
+@@ -85,6 +194,12 @@ class _FingerprintMarkState extends ConsumerState<FingerprintMark>
+ 
+   @override
+   void dispose() {
++    ShellLook.now.removeListener(_lookChanged);
++    _clock?.cancel();
++    _demo?.cancel();
++    _picture?.dispose();
++    _opening.dispose();
++    _seconds.dispose();
+     _present.dispose();
+     _ready.dispose();
+     _scanning.dispose();
+@@ -93,6 +208,12 @@ class _FingerprintMarkState extends ConsumerState<FingerprintMark>
+ 
+   @override
+   Widget build(BuildContext context) {
++    ref.listen(
++      referenceShellProvider.select((state) => state.locked),
++      (before, now) {
++        if (before == true && !now) _play();
++      },
++    );
+     ref.listen<AuthenticationState>(authenticationProvider, (previous, next) {
+       if (previous == null || _shown(previous) != _shown(next)) {
+         _animate(_present, _shown(next));
+@@ -111,8 +232,11 @@ class _FingerprintMarkState extends ConsumerState<FingerprintMark>
+       }
+     });
+     final sensor = ref.watch(
+-      authenticationProvider.select((state) => state.fingerprintSensor),
+-    );
++          authenticationProvider.select((state) => state.fingerprintSensor),
++        ) ??
++        // The look is shown off before the reader has said where it is.
++        (_demo != null ? _lastSensor : null);
++    if (sensor != null) _lastSensor = sensor;
+     if (sensor == null) {
+       return IgnorePointer(
+         child: LayoutBuilder(
+@@ -153,6 +277,11 @@ class _FingerprintMarkState extends ConsumerState<FingerprintMark>
+             ready: _ready,
+             scanning: _scanning,
+             sensor: sensor,
++            opening: _opening,
++            seconds: _seconds,
++            picture: _picture,
++            look: ShellLook.now.value,
++            accent: ShellTheme.of(context).accent,
+           ),
+         ),
+       ),
+@@ -167,8 +296,19 @@ class _FingerprintMarkPainter extends CustomPainter {
+     required this.ready,
+     required this.scanning,
+     required this.sensor,
++    required this.opening,
++    required this.seconds,
++    required this.picture,
++    required this.look,
++    required this.accent,
+   });
+ 
++  final Animation<double> opening;
++  final ValueNotifier<double> seconds;
++  final MarkPicture? picture;
++  final ShellLook look;
++  final Color accent;
++
+   final Animation<double> present;
+   final Animation<double> ready;
+   final Animation<double> scanning;
+@@ -176,23 +316,77 @@ class _FingerprintMarkPainter extends CustomPainter {
+   /// Fractions of the output in its current orientation.
+   final Rect sensor;
+ 
++  void _drawPicture(Canvas canvas, Offset center, double extent, double alpha) {
++    final image = picture?.image;
++    if (image == null) return;
++    final fit = extent / math.max(image.width, image.height);
++    canvas.drawImageRect(
++      image,
++      Offset.zero & Size(image.width.toDouble(), image.height.toDouble()),
++      Rect.fromCenter(
++        center: center,
++        width: image.width * fit,
++        height: image.height * fit,
++      ),
++      Paint()
++        ..filterQuality = FilterQuality.medium
++        ..color = Color.fromRGBO(0, 0, 0, alpha.clamp(0.0, 1.0)),
++    );
++  }
++
+   @override
+   void paint(Canvas canvas, Size size) {
++    final center = fingerprintMarkCenter(sensor, size);
++    final own = ShellLook.color(look.markColor, accent) ??
++        ShellMediaColors.lightForeground;
++    final p = opening.value;
++    if (p < 1) {
++      paintUnlockEffect(canvas, look.unlock, center, size, p, own);
++      if (look.unlock == 'zoom' || look.markWhen == 'unlock') {
++        final radius = _markOuterRadius * look.markSize * (1 + 5 * p);
++        final alpha = 1 - p * p;
++        if (look.mark == 'image') {
++          _drawPicture(canvas, center, radius * 2.2, alpha);
++        } else {
++          paintStyledMark(
++            canvas, look.mark, center, radius, seconds.value, 1, alpha, own,
++          );
++        }
++      }
++    }
+     final alpha = present.value;
+     if (alpha <= 0.0) {
+       return;
+     }
+-    final center = fingerprintMarkCenter(sensor, size);
+-    final ink = Color.lerp(
+-      ShellTelemetryColors.danger,
+-      ShellMediaColors.lightForeground,
+-      ready.value,
+-    )!;
+-    final outerRadius =
+-        _markOuterRadius * (1.0 + (_scanningScale - 1.0) * scanning.value);
++    final ink = Color.lerp(ShellTelemetryColors.danger, own, ready.value)!;
++    final grow = 1.0 + (_scanningScale - 1.0) * scanning.value;
++    final style = look.markWhen == 'unlock' ? 'ring' : look.mark;
++    final radius = _markOuterRadius * look.markSize * grow;
++    if (style == 'image' && picture?.image != null) {
++      _drawPicture(
++        canvas,
++        center,
++        radius * 2.2,
++        alpha * (0.35 + 0.65 * ready.value),
++      );
++      return;
++    }
++    if (style != 'ring' && style != 'image') {
++      paintStyledMark(
++        canvas,
++        style,
++        center,
++        radius,
++        seconds.value,
++        scanning.value,
++        alpha,
++        ink,
++      );
++      return;
++    }
+     canvas.drawCircle(
+       center,
+-      outerRadius - _markStroke / 2,
++      radius - _markStroke / 2,
+       Paint()
+         ..style = PaintingStyle.stroke
+         ..strokeWidth = _markStroke
+@@ -205,5 +399,8 @@ class _FingerprintMarkPainter extends CustomPainter {
+       oldDelegate.present != present ||
+       oldDelegate.ready != ready ||
+       oldDelegate.scanning != scanning ||
++      oldDelegate.picture != picture ||
++      oldDelegate.look != look ||
++      oldDelegate.accent != accent ||
+       oldDelegate.sensor != sensor;
+ }
+new file mode 100644
+--- /dev/null
++++ b/plugins/denial_desktop/lib/src/widgets/styled_mark.dart
+@@ -0,0 +1,254 @@
++import 'dart:async';
++import 'dart:io';
++import 'dart:math' as math;
++import 'dart:ui' as ui;
++
++import 'package:flutter/widgets.dart';
++
++import 'look.dart';
++
++/// Plays a picture or GIF frame by frame, one decoded frame at a time.
++class MarkPicture extends ChangeNotifier {
++  MarkPicture(String path) {
++    unawaited(_load(path));
++  }
++
++  /// A mark is small; a bigger file is a mistake, not a picture for it.
++  static const int _maxBytes = 40 << 20;
++  static const int _width = 420;
++
++  ui.Image? image;
++  ui.Codec? _codec;
++  Timer? _timer;
++  var _playing = false, _disposed = false, _busy = false;
++
++  Future<void> _load(String path) async {
++    try {
++      final file = File(path);
++      if (await file.length() > _maxBytes) throw const FormatException('size');
++      final buffer = await ui.ImmutableBuffer.fromUint8List(
++        await file.readAsBytes(),
++      );
++      final source = await ui.ImageDescriptor.encoded(buffer);
++      final codec = await source.instantiateCodec(
++        targetWidth: math.min(_width, source.width),
++      );
++      if (_disposed) return codec.dispose();
++      _codec = codec;
++      await _next();
++    } on Object catch (error) {
++      debugPrint('fingerprint mark: $path: $error');
++    }
++  }
++
++  Future<void> _next() async {
++    final codec = _codec;
++    if (codec == null || _busy) return;
++    _busy = true;
++    try {
++      final frame = await codec.getNextFrame();
++      if (_disposed) return frame.image.dispose();
++      image?.dispose();
++      image = frame.image;
++      notifyListeners();
++      if (_playing && codec.frameCount > 1) {
++        // Browsers play frames without a time at ten a second; so does this.
++        final wait = frame.duration.inMilliseconds < 20
++            ? const Duration(milliseconds: 100)
++            : frame.duration;
++        _timer = Timer(wait, () => unawaited(_next()));
++      }
++    } on Object catch (error) {
++      debugPrint('fingerprint mark: $error');
++    } finally {
++      _busy = false;
++    }
++  }
++
++  set playing(bool value) {
++    if (value == _playing) return;
++    _playing = value;
++    _timer?.cancel();
++    if (value) unawaited(_next());
++  }
++
++  @override
++  void dispose() {
++    _disposed = true;
++    _timer?.cancel();
++    image?.dispose();
++    _codec?.dispose();
++    super.dispose();
++  }
++}
++
++/// The fingerprint mark's other styles around [center], [radius] out, [t]
++/// seconds in; [scan] is 1 while a finger rests on the sensor.
++void paintStyledMark(
++  Canvas canvas,
++  String style,
++  Offset center,
++  double radius,
++  double t,
++  double scan,
++  double alpha,
++  Color ink,
++) {
++  Paint line(double width, [double strength = 1]) => Paint()
++    ..style = PaintingStyle.stroke
++    ..strokeCap = StrokeCap.round
++    ..strokeWidth = width
++    ..color = ink.withValues(alpha: (alpha * strength).clamp(0.0, 1.0));
++  Paint fill([double strength = 1]) =>
++      Paint()..color = ink.withValues(alpha: (alpha * strength).clamp(0.0, 1.0));
++  const turn = 2 * math.pi;
++  switch (style) {
++    case 'lines':
++      // Ridges that draw themselves and shimmer.
++      for (var i = 0; i < 6; i++) {
++        final r = radius * (0.2 + 0.155 * i);
++        final grow = 0.62 + 0.3 * math.sin(t * 1.6 - i * 0.55);
++        final start = -math.pi / 2 - (math.pi * 0.95) * grow + i * 0.32;
++        canvas.drawArc(
++          Rect.fromCenter(center: center, width: 1.7 * r, height: 2.05 * r),
++          start,
++          turn * 0.93 * grow,
++          false,
++          line(3.2, 0.55 + 0.4 * math.max(scan, math.sin(t * 2.2 - i * 0.7))),
++        );
++      }
++    case 'ripple':
++      final speed = 0.45 + 0.9 * scan;
++      for (var i = 0; i < 3; i++) {
++        final p = (t * speed + i / 3) % 1;
++        canvas.drawCircle(
++          center,
++          radius * (0.35 + 0.95 * p),
++          line(3.5 * (1 - p) + 0.6, (1 - p) * 0.85),
++        );
++      }
++      canvas.drawCircle(center, radius * 0.3, fill(0.32 + 0.3 * scan));
++    case 'orbit':
++      for (var ring = 0; ring < 3; ring++) {
++        final r = radius * (0.5 + 0.25 * ring);
++        final way = ring.isEven ? 1 : -1;
++        final count = 3 + ring * 2;
++        for (var i = 0; i < count; i++) {
++          final a = way * t * (1.5 - 0.3 * ring) * (1 + 2 * scan) +
++              turn * i / count;
++          canvas.drawCircle(
++            center + Offset(math.cos(a), math.sin(a)) * r,
++            3.6 - 0.7 * ring,
++            fill(0.95 - 0.2 * ring),
++          );
++        }
++      }
++    case 'halo':
++      final sweep = SweepGradient(
++        transform: GradientRotation(t * (1.4 + 3 * scan)),
++        colors: [
++          for (final hue in const [0.0, 60.0, 120.0, 180.0, 0.0])
++            HSVColor.fromColor(ink)
++                .withSaturation(
++                  math.max(0.55, HSVColor.fromColor(ink).saturation),
++                )
++                .withHue((HSVColor.fromColor(ink).hue + hue) % 360)
++                .withValue(1)
++                .toColor()
++                .withValues(alpha: alpha),
++        ],
++      ).createShader(Rect.fromCircle(center: center, radius: radius));
++      final breath = 1 + 0.04 * math.sin(t * 2.4);
++      canvas
++        ..drawCircle(
++          center,
++          radius * 0.86 * breath,
++          Paint()
++            ..style = PaintingStyle.stroke
++            ..strokeWidth = 14
++            ..shader = sweep
++            ..maskFilter = const MaskFilter.blur(BlurStyle.normal, 9),
++        )
++        ..drawCircle(
++          center,
++          radius * 0.86 * breath,
++          Paint()
++            ..style = PaintingStyle.stroke
++            ..strokeWidth = 5
++            ..shader = sweep,
++        );
++    case 'pulse':
++      // A heartbeat: two quick beats, then rest.
++      final p = t * (1 + 0.8 * scan) % 1.1;
++      double beat(double at) => math.exp(-math.pow((p - at) * 11, 2));
++      final size = 0.72 + 0.2 * beat(0.18) + 0.13 * beat(0.42);
++      canvas
++        ..drawCircle(center, radius * size, fill(0.16))
++        ..drawCircle(center, radius * size * 0.78, fill(0.24))
++        ..drawCircle(center, radius * size, line(3, 0.9));
++    case 'petals':
++      for (var i = 0; i < 8; i++) {
++        final a = turn * i / 8 + t * (0.35 + 1.6 * scan);
++        final open = 0.62 + 0.14 * math.sin(t * 1.8 + i * math.pi / 2);
++        canvas
++          ..save()
++          ..translate(center.dx, center.dy)
++          ..rotate(a)
++          ..drawOval(
++            Rect.fromLTWH(radius * 0.22, -radius * 0.17, radius * open,
++                radius * 0.34),
++            line(2.6, 0.85),
++          )
++          ..restore();
++      }
++  }
++}
++
++/// What spreads from the sensor as the phone opens, [p] from 0 to 1.
++void paintUnlockEffect(
++  Canvas canvas,
++  String effect,
++  Offset center,
++  Size size,
++  double p,
++  Color ink,
++) {
++  final out = 1 - math.pow(1 - p, 3).toDouble();
++  switch (effect) {
++    case 'wave':
++      final reach = size.longestSide * 1.1;
++      for (var i = 0; i < 3; i++) {
++        final q = (out - i * 0.09).clamp(0.0, 1.0);
++        if (q <= 0) continue;
++        canvas.drawCircle(
++          center,
++          reach * q,
++          Paint()
++            ..style = PaintingStyle.stroke
++            ..strokeWidth = 26 * (1 - q) + 2
++            ..color = ink.withValues(alpha: (1 - p) * (0.6 - 0.16 * i)),
++        );
++      }
++    case 'sparks':
++      final chance = math.Random(7);
++      for (var i = 0; i < 70; i++) {
++        final angle = -math.pi / 2 + (chance.nextDouble() - 0.5) * 2.9;
++        final speed = 0.25 + 0.75 * chance.nextDouble();
++        final far = size.height * 0.75 * speed * out;
++        final at =
++            center +
++            Offset(math.cos(angle), math.sin(angle)) * far +
++            Offset(0, size.height * 0.2 * p * p);
++        canvas.drawCircle(
++          at,
++          (1.5 + 3.5 * chance.nextDouble()) * (1 - p),
++          Paint()
++            ..color = Color.lerp(
++              ink,
++              const Color(0xFFFFFFFF),
++              chance.nextDouble() * 0.6,
++            )!.withValues(alpha: 1 - p * p),
++        );
++      }
++  }
++}
+new file mode 100644

@@ -7,5 +7,5 @@ make() { wayland-scanner client-header "$1" "$work/$2.h"; wayland-scanner privat
 make "$from/wlr-layer-shell-unstable-v1.xml" layer-shell
 make "$xml/xdg-shell/xdg-shell.xml" xdg-shell
 make "$xml/viewporter/viewporter.xml" viewporter
-cc -O2 -I"$work" -o "$1.new" "$from/a52s-live-player.c" "$work"/*.c $(pkg-config --cflags --libs wayland-client wayland-egl egl glesv2 libavcodec libavformat libavutil)
+cc -O2 -I"$work" -o "$1.new" "$from/theme_live_player.c" "$work"/*.c $(pkg-config --cflags --libs wayland-client wayland-egl egl glesv2 libavcodec libavformat libavutil)
 mv "$1.new" "$1"

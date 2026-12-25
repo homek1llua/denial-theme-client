@@ -1,0 +1,39 @@
+--- a/plugins/denial_desktop/lib/src/features/mobile/mobile_application_scene.dart
++++ b/plugins/denial_desktop/lib/src/features/mobile/mobile_application_scene.dart
+@@ -23,6 +23,8 @@ import '../../widgets/back_gesture_layer.dart';
+ import '../../widgets/edge_panel_layer.dart';
+ import '../../widgets/shade/shade_progress.dart';
+ import '../../widgets/shade/system_shade_layer.dart';
++import '../../widgets/lock/lock_screen_layer.dart' show LockLook;
++import '../../widgets/tilt.dart';
+ import 'mobile_launcher_layer.dart';
+ import 'mobile_popup_surface_layer.dart';
+ import 'mobile_wallpaper_client.dart';
+@@ -219,6 +221,9 @@ class _MobileSceneWallpaperState extends ConsumerState<_MobileSceneWallpaper> {
+             !state.homeTransitionActive;
+       }),
+     );
++    final locked = ref.watch(
++      referenceShellProvider.select((state) => state.lockLayerVisible),
++    );
+     final topInset = ref.watch(mobilePresentationTopInsetProvider);
+     final frost = shadeFrostOccludes(context, ref);
+     return ListenableBuilder(
+@@ -229,7 +234,16 @@ class _MobileSceneWallpaperState extends ConsumerState<_MobileSceneWallpaper> {
+             topInset == 0 &&
+             !widget.overviewPresentationActive.value &&
+             !(frost && _shadeCovers.value),
+-        child: wallpaper,
++        child: ValueListenableBuilder(
++          valueListenable: LockLook.home,
++          builder: (context, tilt, wallpaper) => TiltShift(
++            strength: tilt,
++            active: !covered && !locked,
++            depth: TiltShift.back,
++            child: wallpaper!,
++          ),
++          child: wallpaper,
++        ),
+       ),
+       child: Stack(
+         fit: StackFit.expand,

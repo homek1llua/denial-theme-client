@@ -1,0 +1,669 @@
+--- /dev/null
++++ b/plugins/denial_lock_studio/README.md
+@@ -0,0 +1,8 @@
++# Lock Studio
++
++Edits the phone's lock screen on the lock screen itself. Hold the clock, or
++double-tap under the fingerprint mark, and unlock.
++
++The design is `$XDG_CONFIG_HOME/denial/lock-clock.json`, the same file Theme
++Studio writes; the one before the last save is `lock-clock.json.last`. Without
++this plugin the lock screen keeps its design and only the editor is gone.
+new file mode 100644
+--- /dev/null
++++ b/plugins/denial_lock_studio/lib/denial_lock_studio.dart
+@@ -0,0 +1,653 @@
++@Plugin()
++library;
++
++import 'dart:math' as math;
++
++import 'package:denial_desktop/lock_face.dart';
++import 'package:denial_flutter_sdk/controls.dart' show RangeBar;
++import 'package:denial_flutter_sdk/effects.dart' show ShellBackdropBlur;
++import 'package:denial_flutter_sdk/shell_theme.dart';
++import 'package:denial_flutter_sdk/system_services.dart'
++    show hapticsServiceProvider;
++import 'package:denial_sdk/composition.dart';
++import 'package:flutter/widgets.dart';
++import 'package:flutter_riverpod/flutter_riverpod.dart';
++import 'package:material_ui/material_ui.dart' show Icons;
++
++@Provides(LockStudio)
++final class LockStudioPlugin implements LockStudio {
++  const LockStudioPlugin();
++
++  @override
++  Widget build(BuildContext context, {required VoidCallback close}) =>
++      _Studio(close: close);
++}
++
++typedef _Design = Map<String, Object?>;
++
++const _ink = Color(0xFFFFFFFF);
++const _line = Color(0x80FFFFFF), _fill = Color(0x26FFFFFF);
++
++class _Studio extends ConsumerStatefulWidget {
++  const _Studio({required this.close});
++
++  final VoidCallback close;
++
++  @override
++  ConsumerState<_Studio> createState() => _StudioState();
++}
++
++class _StudioState extends ConsumerState<_Studio> {
++  late _Design _design = {...LockLook.read(), 'big': true};
++  final _undo = <_Design>[];
++
++  /// The open panel: `clock` or `more`.
++  String? _panel;
++
++  /// The digits as the finger took them, and how far it has come.
++  Rect _grabbed = Rect.zero;
++  Offset _dragged = Offset.zero;
++  bool _centred = false;
++
++  @override
++  void initState() {
++    super.initState();
++    LockLook.show(_design);
++  }
++
++  /// Remembers the design before a change, for a drag only once.
++  void _step() {
++    _undo.add(_design);
++    if (_undo.length > 50) _undo.removeAt(0);
++  }
++
++  void _show(_Design next) {
++    setState(() => _design = next);
++    LockLook.show(next);
++  }
++
++  void _set(String key, Object? value) {
++    if (_design[key] == value) return;
++    _step();
++    _show({..._design, key: value});
++  }
++
++  /// The digits are drawn once per font, so it has to be there first.
++  Future<void> _setFont(String font) async {
++    final next = {..._design, 'font': font};
++    await LockLook.from(next).fontReady;
++    if (!mounted) return;
++    _step();
++    _show(next);
++  }
++
++  void _takeBack() {
++    if (_undo.isNotEmpty) _show(_undo.removeLast());
++  }
++
++  void _done() {
++    try {
++      LockLook.save(_design);
++    } on Object catch (error) {
++      debugPrint('lock studio: not saved: $error');
++      setState(() => _failed = true);
++      return;
++    }
++    widget.close();
++  }
++
++  bool _failed = false;
++
++  void _grab(LockFaceGeometry face) {
++    _step();
++    _grabbed = face.clock;
++    _dragged = Offset.zero;
++  }
++
++  void _drag(LockFaceGeometry face, Offset delta, {required bool corner}) {
++    _dragged += delta;
++    final next = corner
++        ? LockLook.fitted(
++            _design,
++            face.screen,
++            face.status,
++            Rect.fromPoints(
++              _grabbed.topLeft,
++              Offset(
++                math.max(_grabbed.right + _dragged.dx, _grabbed.left + 72),
++                math.max(_grabbed.bottom + _dragged.dy, _grabbed.top + 40),
++              ),
++            ),
++          )
++        : LockLook.moved(
++            _design,
++            face.screen,
++            face.status,
++            _grabbed.topLeft + _dragged,
++          );
++    final centred = !corner && next['x'] == 0.5;
++    if ((centred && !_centred) || next['stacked'] != _design['stacked']) {
++      ref.read(hapticsServiceProvider).tick();
++    }
++    _centred = centred;
++    _show(next);
++  }
++
++  void _toggle(String panel) =>
++      setState(() => _panel = _panel == panel ? null : panel);
++
++  @override
++  Widget build(BuildContext context) => LockFacePreview(
++    builder: (context, face) {
++      final look = LockLook.now;
++      final frame = face.clock.inflate(8);
++      return Stack(
++        fit: StackFit.expand,
++        children: [
++          // A tap beside everything puts the panel away.
++          GestureDetector(
++            behavior: HitTestBehavior.opaque,
++            onTap: () => setState(() => _panel = null),
++          ),
++          if (_centred)
++            Positioned(
++              left: face.screen.width / 2 - 0.5,
++              width: 1,
++              top: 0,
++              bottom: 0,
++              child: const IgnorePointer(child: ColoredBox(color: _line)),
++            ),
++          if (look.date || look.note.isNotEmpty)
++            Positioned.fromRect(
++              rect: Rect.fromLTRB(
++                face.date.left,
++                face.date.top - 4,
++                face.date.right,
++                frame.top - 4,
++              ),
++              child: _Frame(
++                label: 'Date',
++                radius: 14,
++                onTap: () => _toggle('more'),
++              ),
++            ),
++          Positioned.fromRect(
++            rect: frame,
++            child: _Frame(
++              label: 'Clock',
++              radius: 22,
++              onTap: () => _toggle('clock'),
++              onPanStart: (_) => _grab(face),
++              onPanUpdate: (details) =>
++                  _drag(face, details.delta, corner: false),
++              onPanEnd: (_) => setState(() => _centred = false),
++            ),
++          ),
++          Positioned(
++            left: frame.right - 30,
++            top: frame.bottom - 30,
++            width: 52,
++            height: 52,
++            child: Semantics(
++              label: 'Size of the clock',
++              child: GestureDetector(
++                behavior: HitTestBehavior.opaque,
++                onPanStart: (_) => _grab(face),
++                onPanUpdate: (details) =>
++                    _drag(face, details.delta, corner: true),
++                child: const Center(
++                  child: SizedBox.square(
++                    dimension: 18,
++                    child: DecoratedBox(
++                      decoration: BoxDecoration(
++                        color: _ink,
++                        shape: BoxShape.circle,
++                        boxShadow: [
++                          BoxShadow(color: Color(0x66000000), blurRadius: 6),
++                        ],
++                      ),
++                    ),
++                  ),
++                ),
++              ),
++            ),
++          ),
++          Positioned(
++            left: 10,
++            right: 10,
++            bottom: 26,
++            child: Column(
++              mainAxisSize: MainAxisSize.min,
++              children: [
++                if (_panel case final panel?)
++                  Padding(
++                    padding: const EdgeInsets.only(bottom: 8),
++                    child: _Glass(
++                      radius: 30,
++                      child: ConstrainedBox(
++                        constraints: BoxConstraints(
++                          maxHeight: face.screen.height * 0.42,
++                        ),
++                        child: SingleChildScrollView(
++                          key: ValueKey(panel),
++                          padding: const EdgeInsets.fromLTRB(18, 16, 18, 18),
++                          child: Column(
++                            crossAxisAlignment: CrossAxisAlignment.stretch,
++                            mainAxisSize: MainAxisSize.min,
++                            children: panel == 'clock'
++                                ? _clockPanel(look)
++                                : _morePanel(look),
++                          ),
++                        ),
++                      ),
++                    ),
++                  ),
++                _bar(),
++              ],
++            ),
++          ),
++        ],
++      );
++    },
++  );
++
++  Widget _bar() => _Glass(
++    radius: 30,
++    child: Padding(
++      padding: const EdgeInsets.all(6),
++      child: Row(
++        children: [
++          _Press(
++            label: 'Cancel',
++            icon: Icons.close_rounded,
++            onTap: widget.close,
++          ),
++          _Press(
++            label: 'Undo',
++            icon: Icons.undo_rounded,
++            onTap: _undo.isEmpty ? null : _takeBack,
++          ),
++          Expanded(
++            child: Row(
++              mainAxisAlignment: MainAxisAlignment.center,
++              children: [
++                _Press(
++                  label: 'Clock',
++                  text: 'Clock',
++                  chosen: _panel == 'clock',
++                  onTap: () => _toggle('clock'),
++                ),
++                _Press(
++                  label: 'More',
++                  text: 'More',
++                  chosen: _panel == 'more',
++                  onTap: () => _toggle('more'),
++                ),
++              ],
++            ),
++          ),
++          _Press(
++            label: _failed ? 'Not saved, try again' : 'Done',
++            text: _failed ? 'Not saved' : 'Done',
++            primary: true,
++            onTap: _done,
++          ),
++        ],
++      ),
++    ),
++  );
++
++  List<Widget> _clockPanel(LockLook look) {
++    final glass = look.material == 'glass' || look.material == 'frost';
++    return [
++      SizedBox(
++        height: 60,
++        child: ListView(
++          scrollDirection: Axis.horizontal,
++          children: [
++            for (final font in LockLook.fonts)
++              _Choice(
++                label: 'Font $font',
++                chosen: look.font == font,
++                onTap: () => _setFont(font),
++                child: FutureBuilder<void>(
++                  future: LockLook(font: font).fontReady,
++                  builder: (context, _) => Text(
++                    '12',
++                    style: TextStyle(
++                      fontFamily: LockLook(font: font).family,
++                      fontSize: 28,
++                      height: 1.1,
++                      color: _ink,
++                    ),
++                  ),
++                ),
++              ),
++          ],
++        ),
++      ),
++      _slider('Thickness', 'weight', look.weight, 1, 1000),
++      _slider('Height', 'height', look.height, 0, 1),
++      const SizedBox(height: 14),
++      Wrap(
++        spacing: 6,
++        runSpacing: 6,
++        children: [
++          for (final (name, title) in const [
++            ('glass', 'Glass'),
++            ('frost', 'Frosted'),
++            ('gradient', 'Mixed'),
++            ('solid', 'Plain'),
++            ('outline', 'Outline'),
++          ])
++            _Press(
++              label: title,
++              text: title,
++              chosen: look.material == name,
++              onTap: () => _set('material', name),
++            ),
++        ],
++      ),
++      if (glass) ...[
++        _slider('Blur', 'blur', look.blur, 0, 1),
++        _slider('Brightness', 'bright', look.bright, 0, 1),
++      ] else
++        _colours('color', look.color),
++      if (look.material == 'gradient') _colours('color2', look.color2),
++      _slider('Glow', 'glow', look.glow, 0, 1),
++    ];
++  }
++
++  List<Widget> _morePanel(LockLook look) => [
++    _slider('3D depth', 'tilt', look.tilt, 0, 1),
++    if (look.tilt > 0)
++      _switch('3D on the home screen too', 'tiltHome', look.tiltHome),
++    _switch('Date', 'date', look.date),
++    _switch('Colon in the time', 'colon', look.colon),
++    _switch('Figure in front of the clock', 'depth', look.depth),
++    _switch('Make room for notifications', 'shrink', look.shrink),
++  ];
++
++  Widget _slider(
++    String title,
++    String key,
++    double value,
++    double min,
++    double max,
++  ) => Padding(
++    padding: const EdgeInsets.only(top: 12),
++    child: Row(
++      children: [
++        SizedBox(width: 92, child: Text(title, style: _text(15))),
++        Expanded(
++          child: Semantics(
++            label: title,
++            child: RangeBar(
++              value: (value - min) / (max - min),
++              activeColor: _ink,
++              inactiveColor: _fill,
++              height: 28,
++              showValueMarker: false,
++              onChangeStart: _step,
++              onChanged: (at) =>
++                  _show({..._design, key: min + at * (max - min)}),
++              onChangeEnd: (at) =>
++                  _show({..._design, key: min + at * (max - min)}),
++            ),
++          ),
++        ),
++      ],
++    ),
++  );
++
++  Widget _colours(String key, String chosen) => Padding(
++    padding: const EdgeInsets.only(top: 12),
++    child: SizedBox(
++      height: 44,
++      child: ListView(
++        scrollDirection: Axis.horizontal,
++        children: [
++          for (final name in {
++            'white',
++            'accent',
++            '#ffc9d6',
++            '#ffd3b0',
++            '#fff1a8',
++            '#bff0c9',
++            '#b8e4ff',
++            '#7c9cff',
++            '#cdbcff',
++            '#1c1c22',
++            chosen,
++          })
++            _Choice(
++              label: 'Colour $name',
++              chosen: name == chosen,
++              onTap: () => _set(key, name),
++              child: SizedBox.square(
++                dimension: 26,
++                child: DecoratedBox(
++                  decoration: BoxDecoration(
++                    shape: BoxShape.circle,
++                    border: Border.all(color: _line),
++                    color: _colour(name),
++                  ),
++                ),
++              ),
++            ),
++        ],
++      ),
++    ),
++  );
++
++  Color _colour(String name) => switch (name) {
++    'white' => _ink,
++    'accent' => ShellTheme.of(context).accent,
++    _ => Color(
++      0xFF000000 | (int.tryParse(name.replaceFirst('#', ''), radix: 16) ?? 0),
++    ),
++  };
++
++  Widget _switch(String title, String key, bool on) => Semantics(
++    toggled: on,
++    label: title,
++    excludeSemantics: true,
++    child: GestureDetector(
++      behavior: HitTestBehavior.opaque,
++      onTap: () => _set(key, !on),
++      child: SizedBox(
++        height: 48,
++        child: Row(
++          children: [
++            Expanded(child: Text(title, style: _text(16))),
++            AnimatedContainer(
++              duration: const Duration(milliseconds: 160),
++              width: 48,
++              height: 28,
++              padding: const EdgeInsets.all(3),
++              alignment: on ? Alignment.centerRight : Alignment.centerLeft,
++              decoration: BoxDecoration(
++                color: on ? ShellTheme.of(context).accent : _fill,
++                borderRadius: BorderRadius.circular(14),
++              ),
++              child: const SizedBox.square(
++                dimension: 22,
++                child: DecoratedBox(
++                  decoration: BoxDecoration(
++                    color: _ink,
++                    shape: BoxShape.circle,
++                  ),
++                ),
++              ),
++            ),
++          ],
++        ),
++      ),
++    ),
++  );
++}
++
++TextStyle _text(double size, {Color color = _ink}) => TextStyle(
++  color: color,
++  fontSize: size,
++  height: 1.2,
++  fontWeight: FontWeight.w500,
++);
++
++/// The outline of a part that can be changed.
++class _Frame extends StatelessWidget {
++  const _Frame({
++    required this.label,
++    required this.radius,
++    required this.onTap,
++    this.onPanStart,
++    this.onPanUpdate,
++    this.onPanEnd,
++  });
++
++  final String label;
++  final double radius;
++  final VoidCallback onTap;
++  final GestureDragStartCallback? onPanStart;
++  final GestureDragUpdateCallback? onPanUpdate;
++  final GestureDragEndCallback? onPanEnd;
++
++  @override
++  Widget build(BuildContext context) => Semantics(
++    button: true,
++    label: label,
++    child: GestureDetector(
++      behavior: HitTestBehavior.opaque,
++      onTap: onTap,
++      onPanStart: onPanStart,
++      onPanUpdate: onPanUpdate,
++      onPanEnd: onPanEnd,
++      child: DecoratedBox(
++        decoration: BoxDecoration(
++          borderRadius: BorderRadius.circular(radius),
++          border: Border.all(color: _line, width: 1.5),
++        ),
++      ),
++    ),
++  );
++}
++
++class _Glass extends StatelessWidget {
++  const _Glass({required this.radius, required this.child});
++
++  final double radius;
++  final Widget child;
++
++  @override
++  Widget build(BuildContext context) => ShellBackdropBlur(
++    borderRadius: BorderRadius.circular(radius),
++    child: DecoratedBox(
++      decoration: BoxDecoration(
++        color: const Color(0x80101014),
++        borderRadius: BorderRadius.circular(radius),
++      ),
++      child: child,
++    ),
++  );
++}
++
++/// A button with an icon or a word.
++class _Press extends StatelessWidget {
++  const _Press({
++    required this.label,
++    required this.onTap,
++    this.icon,
++    this.text,
++    this.chosen = false,
++    this.primary = false,
++  });
++
++  final String label;
++  final IconData? icon;
++  final String? text;
++  final bool chosen, primary;
++  final VoidCallback? onTap;
++
++  @override
++  Widget build(BuildContext context) {
++    final accent = ShellTheme.of(context).accentPalette;
++    final ink = primary
++        ? accent.onContainer
++        : onTap == null
++        ? const Color(0x59FFFFFF)
++        : _ink;
++    return Semantics(
++      button: true,
++      selected: chosen,
++      enabled: onTap != null,
++      label: label,
++      excludeSemantics: true,
++      child: GestureDetector(
++        behavior: HitTestBehavior.opaque,
++        onTap: onTap,
++        child: Container(
++          height: 44,
++          constraints: const BoxConstraints(minWidth: 44),
++          padding: EdgeInsets.symmetric(horizontal: text == null ? 10 : 16),
++          decoration: BoxDecoration(
++            color: primary
++                ? accent.container
++                : chosen
++                ? const Color(0x40FFFFFF)
++                : null,
++            borderRadius: BorderRadius.circular(22),
++          ),
++          child: icon != null
++              ? Center(
++                  widthFactor: 1,
++                  child: Icon(icon, size: 22, color: ink),
++                )
++              : Center(
++                  widthFactor: 1,
++                  child: Text(text!, style: _text(15, color: ink)),
++                ),
++        ),
++      ),
++    );
++  }
++}
++
++/// One of a row of samples.
++class _Choice extends StatelessWidget {
++  const _Choice({
++    required this.label,
++    required this.chosen,
++    required this.onTap,
++    required this.child,
++  });
++
++  final String label;
++  final bool chosen;
++  final VoidCallback onTap;
++  final Widget child;
++
++  @override
++  Widget build(BuildContext context) => Semantics(
++    button: true,
++    selected: chosen,
++    label: label,
++    excludeSemantics: true,
++    child: GestureDetector(
++      behavior: HitTestBehavior.opaque,
++      onTap: onTap,
++      child: Container(
++        constraints: const BoxConstraints(minWidth: 44),
++        padding: const EdgeInsets.symmetric(horizontal: 8),
++        margin: const EdgeInsets.only(right: 4),
++        decoration: BoxDecoration(
++          borderRadius: BorderRadius.circular(16),
++          border: Border.all(
++            width: 2,
++            color: chosen ? _ink : const Color(0x00000000),
++          ),
++        ),
++        child: Center(widthFactor: 1, child: child),
++      ),
++    ),
++  );
++}
+new file mode 100644

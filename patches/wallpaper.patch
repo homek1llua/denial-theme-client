@@ -1,0 +1,340 @@
+--- a/plugins/denial_desktop/lib/src/features/mobile/mobile_wallpaper_client.dart
++++ b/plugins/denial_desktop/lib/src/features/mobile/mobile_wallpaper_client.dart
+@@ -14,7 +14,20 @@ import '../../state/phone_desk.dart';
+ /// It covers the shell's own wallpaper on the home and lock screens. That
+ /// one stays beneath it, frosted once for the glass of windows and panels:
+ /// a moving picture is never captured.
+-final mobileWallpaperClientProvider = Provider<DenialWindow?>((ref) {
++final mobileWallpaperClientProvider = Provider<DenialWindow?>(
++  (ref) => _backgroundClient(ref, subject: false),
++);
++
++/// The same picture's subject on nothing, from a client that can cut it out
++/// of its video: the lock screen draws it over the clock.
++final mobileWallpaperSubjectProvider = Provider<DenialWindow?>(
++  (ref) => _backgroundClient(ref, subject: true),
++);
++
++/// The layer surface's namespace, which arrives as its app id.
++const String _subjectNamespace = 'a52s-wallpaper-subject';
++
++DenialWindow? _backgroundClient(Ref ref, {required bool subject}) {
+   if (ref.watch(effectiveShellPresentationProvider) !=
+       ReferenceShellProfile.mobile) {
+     return null;
+@@ -24,6 +37,7 @@ final mobileWallpaperClientProvider = Provider<DenialWindow?>((ref) {
+       for (final surface in state.layerSurfaces.reversed) {
+         if (surface.contentKind ==
+                 DenialWindowContentKind.layerShellBackground &&
++            (surface.appId == _subjectNamespace) == subject &&
+             !surface.isHeld &&
+             !surface.minimized &&
+             surface.geometry != null &&
+@@ -34,18 +48,22 @@ final mobileWallpaperClientProvider = Provider<DenialWindow?>((ref) {
+       return null;
+     }),
+   );
+-});
++}
+ 
+ /// Draws [mobileWallpaperClientProvider]'s surface over the whole box.
+ ///
+ /// Denial asks the client for frames only while some output shows it, so
+ /// wherever this is offstage or covered the client decodes nothing.
+ class MobileWallpaperClient extends ConsumerWidget {
+-  const MobileWallpaperClient({super.key});
++  const MobileWallpaperClient({super.key, this.subject = false});
++
++  final bool subject;
+ 
+   @override
+   Widget build(BuildContext context, WidgetRef ref) {
+-    final surface = ref.watch(mobileWallpaperClientProvider);
++    final surface = ref.watch(
++      subject ? mobileWallpaperSubjectProvider : mobileWallpaperClientProvider,
++    );
+     if (surface == null) {
+       return const SizedBox.shrink();
+     }
+--- /dev/null
++++ b/plugins/denial_desktop/lib/src/widgets/tilt.dart
+@@ -0,0 +1,254 @@
++import 'dart:async';
++import 'dart:convert';
++import 'dart:io';
++import 'dart:math' as math;
++
++import 'package:flutter/foundation.dart';
++import 'package:flutter/scheduler.dart';
++import 'package:flutter/widgets.dart';
++
++/// How far the phone is turned from how it was held a moment ago, -1 to 1
++/// each way: where a far picture behind the glass goes, seen from the same
++/// place. What the phone was turned to becomes the new middle within seconds, so it works lying down.
++///
++/// The gyroscope runs only while somebody listens and the screen is lit.
++class Tilt extends ChangeNotifier implements ValueListenable<Offset> {
++  Tilt._();
++
++  static final now = Tilt._();
++
++  /// A turn of this many degrees is all the way.
++  static const double reach = 14;
++  static const double _forget = 2.6, _follow = 0.07;
++
++  Offset _value = Offset.zero, _aim = Offset.zero;
++  Process? _sensor;
++  var _starting = false, _watching = false;
++  DateTime _heard = DateTime(0), _began = DateTime(0);
++  DateTime _looked = DateTime(0);
++  Duration? _last;
++  Timer? _retry;
++  bool _paused = false;
++
++  /// On the always-on display everything rests in the middle.
++  set paused(bool value) {
++    if (_paused == value) return;
++    _paused = value;
++    if (value) {
++      _stop();
++      notifyListeners();
++    } else {
++      unawaited(_start());
++    }
++  }
++
++  @override
++  Offset get value => _value;
++
++  @override
++  void addListener(VoidCallback listener) {
++    super.addListener(listener);
++    if (!_watching) {
++      _watching = true;
++      SchedulerBinding.instance.addPersistentFrameCallback(_onFrame);
++    }
++    unawaited(_start());
++  }
++
++  @override
++  void removeListener(VoidCallback listener) {
++    super.removeListener(listener);
++    if (!hasListeners) _stop();
++  }
++
++  /// A shell that is replaced leaves its sensor program running; it even
++  /// ignores the broken pipe.
++  static final _cleared = Process.run('pkill', const [
++    '-KILL', '-f', r'^ssccli --timeout 86400 --sensor gyroscope', //
++  ]);
++
++  Future<void> _start() async {
++    if (_sensor != null || _starting || _paused || !hasListeners) return;
++    _starting = true;
++    try {
++      await _cleared;
++      final sensor = await Process.start('ssccli', const [
++        '--timeout', '86400', '--sensor', 'gyroscope', //
++      ]);
++      _sensor = sensor;
++      _heard = _began = DateTime.now();
++      unawaited(sensor.stderr.drain<void>());
++      sensor.stdout
++          .transform(const SystemEncoding().decoder)
++          .transform(const LineSplitter())
++          .listen((line) {
++            if (parse(line) case final (double, double) turn?) _turned(turn);
++          });
++      unawaited(
++        sensor.exitCode.then((_) {
++          if (!identical(_sensor, sensor)) return;
++          // It ended by itself: the sensor processor may be starting.
++          _sensor = null;
++          _retry = Timer(const Duration(seconds: 5), _start);
++        }),
++      );
++    } on ProcessException {
++      // This phone has no such sensor; the picture stays still.
++    } finally {
++      _starting = false;
++    }
++    if (!hasListeners || _paused) _stop();
++  }
++
++  void _stop() {
++    _retry?.cancel();
++    final sensor = _sensor;
++    _sensor = null;
++    // Denial's programs start with the polite signals blocked.
++    sensor?.kill(ProcessSignal.sigkill);
++    _aim = _value = Offset.zero;
++  }
++
++  static final _measured = RegExp(r'X=(\S+)\s+Y=(\S+)\s+Z=');
++
++  /// The turn around the screen's two axes in degrees a second.
++  @visibleForTesting
++  static (double, double)? parse(String line) {
++    final match = _measured.firstMatch(line);
++    final x = double.tryParse(match?.group(1) ?? '');
++    final y = double.tryParse(match?.group(2) ?? '');
++    // It says m/s and means radians a second.
++    const degrees = 180 / math.pi;
++    return x == null || y == null ? null : (x * degrees, y * degrees);
++  }
++
++  /// Adds [turn], in degrees a second, to [aim] and lets it sink back.
++  @visibleForTesting
++  static Offset advance(Offset aim, (double, double) turn, double seconds) {
++    // Under a degree a second it is the sensor's own noise.
++    double clean(double v) => v.abs() < 1 ? 0 : v;
++    final fade = math.exp(-seconds / _forget);
++    return Offset(
++      (aim.dx * fade - clean(turn.$2) * seconds / reach).clamp(-1.0, 1.0),
++      (aim.dy * fade - clean(turn.$1) * seconds / reach).clamp(-1.0, 1.0),
++    );
++  }
++
++  void _turned((double, double) turn) {
++    final now = DateTime.now();
++    final seconds = now.difference(_heard).inMicroseconds / 1e6;
++    _heard = now;
++    // The first readings after it starts are wild.
++    if (now.difference(_began).inMilliseconds < 400) return;
++    _aim = advance(_aim, turn, seconds.clamp(0.0, 0.1));
++    if ((_aim - _value).distance > 0.002) {
++      SchedulerBinding.instance.scheduleFrame();
++    }
++    if (now.difference(_looked).inSeconds >= 2 && !_lit(now)) _stop();
++  }
++
++  /// The panel's own switch: frames are drawn in the dark too. Without one to
++  /// ask, the screen counts as lit.
++  static final _panels = () {
++    try {
++      return [
++        for (final entry in Directory('/sys/class/drm').listSync())
++          // sde-conn-1-DSI-1 is listed too and has no switch.
++          if (entry.path.contains('-DSI-'))
++            if (File('${entry.path}/dpms') case final panel
++                when panel.existsSync())
++              panel,
++      ];
++    } on FileSystemException {
++      return const <File>[];
++    }
++  }();
++
++  bool _lit(DateTime now) {
++    _looked = now;
++    try {
++      return _panels.isEmpty ||
++          _panels.any((panel) => panel.readAsStringSync().startsWith('On'));
++    } on FileSystemException {
++      return true;
++    }
++  }
++
++  void _onFrame(Duration time) {
++    final last = _last;
++    _last = time;
++    if (!hasListeners) return;
++    if (_sensor == null) {
++      // The screen is back.
++      final now = DateTime.now();
++      if (_retry?.isActive != true &&
++          !_paused &&
++          now.difference(_looked).inMilliseconds >= 300 &&
++          _lit(now)) {
++        unawaited(_start());
++      }
++      return;
++    }
++    final left = _aim - _value;
++    if (left.distance <= 0.002 || last == null) return;
++    final seconds = ((time - last).inMicroseconds / 1e6).clamp(0.0, 0.05);
++    _value += left * (1 - math.exp(-seconds / _follow));
++    // The frame that is being built: its listeners rebuild in the next.
++    SchedulerBinding.instance.addPostFrameCallback((_) => notifyListeners());
++    SchedulerBinding.instance.scheduleFrame();
++  }
++}
++
++/// Moves [child] with the phone, by [depth] of its width at the most, and
++/// makes it a little larger so that no edge comes into view.
++class TiltShift extends StatelessWidget {
++  const TiltShift({
++    super.key,
++    required this.strength,
++    required this.depth,
++    this.active = true,
++    required this.child,
++  });
++
++  /// The farthest layer's [depth]; every layer is enlarged for it.
++  static const double back = 0.045;
++
++  /// The figure before the clock goes the other way.
++  static const double front = -0.018;
++
++  static double scale(double strength) => 1 + 2.2 * back * strength;
++
++  /// 0 leaves [child] as it is, without the sensor.
++  final double strength;
++
++  /// Positive lies behind the screen, negative before it.
++  final double depth;
++
++  /// Whether anybody can see it.
++  final bool active;
++  final Widget child;
++
++  static Offset shift(Size size, double strength, double depth) =>
++      Tilt.now.value * (size.width * strength * depth);
++
++  @override
++  Widget build(BuildContext context) {
++    final size = MediaQuery.sizeOf(context);
++    final larger = scale(strength);
++    // The same widgets with and without movement, so that nothing beneath is
++    // built and loaded again as it starts.
++    return AnimatedBuilder(
++      animation: active && strength > 0 ? Tilt.now : kAlwaysDismissedAnimation,
++      builder: (context, child) {
++        final by = shift(size, strength, depth);
++        return Transform(
++          alignment: Alignment.center,
++          transform: Matrix4.translationValues(by.dx, by.dy, 0)
++            ..scaleByDouble(larger, larger, 1, 1),
++          child: child,
++        );
++      },
++      child: child,
++    );
++  }
++}
+new file mode 100644
+--- /dev/null
++++ b/plugins/denial_desktop/test/tilt_test.dart
+@@ -0,0 +1,20 @@
++import 'package:denial_desktop/src/widgets/tilt.dart';
++import 'package:flutter/widgets.dart';
++import 'package:flutter_test/flutter_test.dart';
++
++void main() {
++  test('a turn moves the picture and is forgotten, noise does nothing', () {
++    final turn = Tilt.parse('Gyroscope sensor measurement: X=0.01 Y=-1.0472 Z=1 m/s');
++    expect(turn!.$2, closeTo(-60, 0.1));
++    var aim = Offset.zero;
++    for (var i = 0; i < 6; i++) {
++      aim = Tilt.advance(aim, turn, 1 / 30);
++    }
++    expect(aim.dx, greaterThan(0.7));
++    expect(aim.dy, 0);
++    for (var i = 0; i < 300; i++) {
++      aim = Tilt.advance(aim, (0.4, -0.6), 1 / 30);
++    }
++    expect(aim.distance, lessThan(0.03));
++  });
++}
+new file mode 100644

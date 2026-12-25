@@ -1,0 +1,1044 @@
+--- /dev/null
++++ b/plugins/denial_desktop/lib/src/widgets/island.dart
+@@ -0,0 +1,1040 @@
++part of 'notification_banner.dart';
++
++/// What the island shows, as the Unlock Animations app writes it to
++/// `$XDG_CONFIG_HOME/denial/island.json`. Off, notifications come as banners.
++@immutable
++class IslandConfig {
++  const IslandConfig({
++    this.enabled = false,
++    this.media = true,
++    this.notifications = true,
++    this.events = true,
++    this.sounds = true,
++    this.camera = 57,
++  });
++
++  final bool enabled, media, notifications;
++
++  /// Charging and unlocking.
++  final bool events;
++  final bool sounds;
++
++  /// The camera's centre below the screen's edge, in physical pixels.
++  final double camera;
++
++  static final now = ValueNotifier(const IslandConfig());
++  static StreamSubscription<FileSystemEvent>? _following;
++
++  static void follow() {
++    if (_following != null) return;
++    final env = Platform.environment;
++    final home = env['XDG_CONFIG_HOME'] ?? '${env['HOME']}/.config';
++    final file = File('$home/denial/island.json');
++    void load() {
++      try {
++        final json = jsonDecode(file.readAsStringSync());
++        if (json is! Map) return;
++        final camera = json['camera'];
++        now.value = IslandConfig(
++          enabled: json['enabled'] == true,
++          media: json['media'] != false,
++          notifications: json['notifications'] != false,
++          events: json['events'] != false,
++          sounds: json['sounds'] != false,
++          camera: camera is num && camera.isFinite
++              ? camera.toDouble().clamp(20.0, 200.0)
++              : 57,
++        );
++      } on FileSystemException {
++        // Never set.
++      } on FormatException {
++        // Being written.
++      }
++    }
++
++    load();
++    try {
++      _following = file.parent.watch().listen((event) {
++        final to = event is FileSystemMoveEvent ? event.destination : null;
++        if (event.path == file.path || to == file.path) load();
++      });
++    } on FileSystemException catch (error) {
++      debugPrint('island: cannot follow its settings: $error');
++    }
++  }
++}
++
++/// Notifications on a phone: in the island where it is on, else as banners.
++class MobileIslandLayer extends ConsumerStatefulWidget {
++  const MobileIslandLayer({super.key});
++
++  @override
++  ConsumerState<MobileIslandLayer> createState() => _MobileIslandLayerState();
++}
++
++class _MobileIslandLayerState extends ConsumerState<MobileIslandLayer> {
++  @override
++  void initState() {
++    super.initState();
++    IslandConfig.follow();
++  }
++
++  @override
++  Widget build(BuildContext context) => ValueListenableBuilder(
++    valueListenable: IslandConfig.now,
++    builder: (context, config, _) {
++      final size = MediaQuery.sizeOf(context);
++      // On its side the camera is no longer at the top.
++      final island =
++          config.enabled &&
++          size.height > size.width &&
++          showsTransientOverlay(context, ref);
++      return Stack(
++        fit: StackFit.expand,
++        children: [
++          if (!island || !config.notifications)
++            const NotificationBannerLayer(mobile: true),
++          if (island) _Island(config: config),
++        ],
++      );
++    },
++  );
++}
++
++enum _IslandFace { idle, media, charging, unlocked, notification, player }
++
++/// A black pill around the camera that grows into what is going on: the
++/// playing track, a charger, an unlock, a notification. A tap opens it, a hold
++/// or a pull opens the player, a swipe sends it away.
++class _Island extends ConsumerStatefulWidget {
++  const _Island({required this.config});
++
++  final IslandConfig config;
++
++  @override
++  ConsumerState<_Island> createState() => _IslandState();
++}
++
++class _IslandState extends ConsumerState<_Island>
++    with SingleTickerProviderStateMixin {
++  /// 0 at [_from], 1 at the current face's size, a little past it between.
++  late final AnimationController _morph = AnimationController.unbounded(
++    vsync: this,
++    value: 1,
++  );
++  Size _from = Size.zero, _to = Size.zero;
++  var _face = _IslandFace.idle;
++
++  /// Charging or unlocked, for a moment.
++  _IslandFace? _event;
++  Timer? _eventEnd, _hide, _playerEnd, _pausedEnd;
++  var _playerOpen = false;
++
++  /// The track swiped away, and whether a paused one has left by itself.
++  String? _dismissedTrack;
++  var _pausedAway = false;
++  int? _shownNotification;
++  double _dragX = 0, _dragY = 0;
++
++  /// Kept for the way out.
++  DesktopNotification? _lastNotification;
++
++  @override
++  void dispose() {
++    for (final timer in [_eventEnd, _hide, _playerEnd, _pausedEnd]) {
++      timer?.cancel();
++    }
++    _morph.dispose();
++    super.dispose();
++  }
++
++  void _sound(String name) {
++    if (!widget.config.sounds) return;
++    unawaited(
++      Process.run('pw-play', [
++        '--volume=0.6',
++        '/usr/local/share/denial-island/$name.wav',
++      ]).then<void>((_) {}, onError: (Object error) {
++        debugPrint('island: no sound: $error');
++      }),
++    );
++  }
++
++  void _show(_IslandFace event, String sound) {
++    if (!widget.config.events) return;
++    _sound(sound);
++    _eventEnd?.cancel();
++    _eventEnd = Timer(
++      Duration(milliseconds: event == _IslandFace.charging ? 3200 : 1500),
++      () => mounted ? setState(() => _event = null) : null,
++    );
++    setState(() => _event = event);
++  }
++
++  void _openPlayer() {
++    ref.read(hapticsServiceProvider).heavyClick();
++    _sound('open');
++    setState(() => _playerOpen = true);
++    _keepPlayer();
++  }
++
++  /// The open player leaves by itself once nobody touches it.
++  void _keepPlayer() {
++    _playerEnd?.cancel();
++    _playerEnd = Timer(const Duration(seconds: 7), _closePlayer);
++  }
++
++  void _closePlayer() {
++    _playerEnd?.cancel();
++    if (mounted && _playerOpen) setState(() => _playerOpen = false);
++  }
++
++  void _arm(DesktopNotification notification) {
++    _hide?.cancel();
++    if (notification.bannerDuration == null) return;
++    _hide = Timer(const Duration(seconds: 5), () {
++      if (!mounted) return;
++      ref
++          .read(desktopNotificationsProvider.notifier)
++          .hideBanner(notification.id);
++    });
++  }
++
++  static String _trackOf(MprisPlaybackState playback) =>
++      '${playback.serviceName}\n${playback.title}\n${playback.artistLabel}';
++
++  /// Where the pill is now, wherever its spring has taken it.
++  Size get _size {
++    final size = Size.lerp(_from, _to, _morph.value)!;
++    return Size(math.max(1, size.width), math.max(1, size.height));
++  }
++
++  void _become(_IslandFace face, Size size) {
++    if (size == _to && face == _face) return;
++    final still = MediaQuery.disableAnimationsOf(context);
++    final grows = size.width * size.height > _to.width * _to.height;
++    _from = _to == Size.zero || still ? size : _size;
++    _to = size;
++    _face = face;
++    if (still || _from == _to) {
++      _morph.value = 1;
++      return;
++    }
++    // Bounces open, settles shut.
++    final spring = SpringDescription(
++      mass: 1,
++      stiffness: grows ? 300 : 340,
++      damping: grows ? 23 : 32,
++    );
++    _morph.value = 0;
++    unawaited(_morph.animateWith(SpringSimulation(spring, 0, 1, 0)));
++  }
++
++  @override
++  Widget build(BuildContext context) {
++    final config = widget.config;
++    final (locked, shade, hidden) = ref.watch(
++      referenceShellProvider.select(
++        (state) => (
++          state.lockLayerVisible,
++          state.quickSettingsEngaged,
++          state.statusBarTucked,
++        ),
++      ),
++    );
++    ref
++      ..listen(batteryProvider.select((battery) => battery.charging), (
++        before,
++        charging,
++      ) {
++        if (before == false && charging) {
++          _show(_IslandFace.charging, 'charge');
++        }
++      })
++      ..listen(
++        referenceShellProvider.select((state) => state.locked),
++        (before, now) {
++          if (before == true && !now) _show(_IslandFace.unlocked, 'unlock');
++        },
++      );
++    final battery = ref.watch(batteryProvider);
++    final media = config.media
++        ? ref.watch(mediaPlaybackProvider).value
++        : null;
++    final notifications = ref.watch(desktopNotificationsProvider);
++    final preview = locked
++        ? notifications.lockPreview
++        : NotificationPreviewMode.full;
++    final banners = notifications.bannerNotifications;
++    final notification =
++        !config.notifications ||
++            shade ||
++            banners.isEmpty ||
++            banners.first.historyOnly ||
++            preview == NotificationPreviewMode.hidden
++        ? null
++        : banners.first;
++    if (notification != null &&
++        (notification.id != _shownNotification ||
++            (notification.alert &&
++                !identical(notification, _lastNotification)))) {
++      _arm(notification);
++      // Android rings for its own notifications.
++      if (notification.alert &&
++          !notification.suppressSound &&
++          !notification.desktopEntry.startsWith('droidloom-')) {
++        _sound('notify');
++      }
++    }
++    if (notification != null) _lastNotification = notification;
++    _shownNotification = notification?.id;
++
++    final playing = media?.playing ?? false;
++    if (playing) {
++      _pausedEnd?.cancel();
++      _pausedEnd = null;
++      _pausedAway = false;
++    } else {
++      _pausedEnd ??= Timer(const Duration(seconds: 20), () {
++        if (mounted) setState(() => _pausedAway = true);
++      });
++    }
++    final track = media == null || !media.available ? null : _trackOf(media);
++    if (track != _dismissedTrack) _dismissedTrack = null;
++    final showsMedia =
++        track != null && track != _dismissedTrack && !_pausedAway;
++    if (track == null) _playerOpen = false;
++
++    final face = shade || (hidden && notification == null)
++        ? _IslandFace.idle
++        : notification != null
++        ? _IslandFace.notification
++        : _playerOpen && !locked
++        ? _IslandFace.player
++        : _event ?? (showsMedia ? _IslandFace.media : _IslandFace.idle);
++
++    final screen = MediaQuery.sizeOf(context);
++    final ratio = MediaQuery.devicePixelRatioOf(context);
++    final pill = 88 / ratio;
++    final top = config.camera / ratio - pill / 2;
++    final wide = screen.width - 20;
++    final actions =
++        notification?.actions
++            .where((action) => action.key != 'default' && action.label != '')
++            .take(3)
++            .toList() ??
++        const <DesktopNotificationAction>[];
++    _become(face, switch (face) {
++      _IslandFace.idle => Size(pill, pill),
++      _IslandFace.media => Size(pill * 4.3, pill),
++      _IslandFace.charging => Size(pill * 6.6, pill),
++      _IslandFace.unlocked => Size(pill * 3.4, pill),
++      _IslandFace.notification => Size(
++        wide,
++        pill + 76 + (actions.isEmpty || locked ? 0 : 48),
++      ),
++      _IslandFace.player => Size(wide, pill + 176),
++    });
++
++    final content = switch (face) {
++      _IslandFace.idle => const SizedBox.shrink(),
++      _IslandFace.media => _IslandTrack(
++        playback: media!,
++        size: pill,
++        playing: playing,
++      ),
++      _IslandFace.charging => _IslandCharging(
++        size: pill,
++        level: battery.capacity ?? 0,
++      ),
++      _IslandFace.unlocked => Align(
++        alignment: Alignment.centerLeft,
++        child: Padding(
++          padding: EdgeInsets.only(left: pill * 0.32),
++          child: Icon(
++            Icons.lock_open_rounded,
++            size: pill * 0.56,
++            color: ShellMediaColors.lightForeground,
++          ),
++        ),
++      ),
++      _IslandFace.notification => _IslandNotification(
++        key: ValueKey(notification!.id),
++        notification: notification,
++        head: pill,
++        actions: locked ? const [] : actions,
++        onAction: (key) => ref
++            .read(desktopNotificationsProvider.notifier)
++            .invokeAction(notification.id, key),
++      ),
++      _IslandFace.player => Padding(
++        padding: EdgeInsets.fromLTRB(18, pill - 4, 18, 12),
++        child: _IslandPlayer(playback: media!, onTouch: _keepPlayer),
++      ),
++    };
++    final target = _to;
++    final interactive = !locked && face != _IslandFace.idle;
++
++    return Stack(
++      fit: StackFit.expand,
++      children: [
++        // A tap beside the open player closes it and does nothing else.
++        if (face == _IslandFace.player)
++          ShellInputRegion(
++            debugLabel: 'Island background',
++            pointerPolicy: ShellPointerPolicy.fullScene,
++            child: GestureDetector(
++              behavior: HitTestBehavior.opaque,
++              onTap: _closePlayer,
++              onVerticalDragStart: (_) => _closePlayer(),
++            ),
++          ),
++        Positioned(
++          top: top,
++          left: (screen.width - target.width) / 2,
++          width: target.width,
++          height: target.height,
++          child: ShellInputRegion(
++            debugLabel: 'Island',
++            // Laid out at its target: the input layout moves once a change.
++            active: interactive,
++            child: IgnorePointer(
++              ignoring: !interactive,
++              child: _gestures(
++                face,
++                notification,
++                RepaintBoundary(
++                  child: _IslandShape(
++                    morph: _morph,
++                    size: () => _size,
++                    visible: face != _IslandFace.idle,
++                    child: AnimatedSwitcher(
++                      duration: Motion.scaled(
++                        const Duration(milliseconds: 260),
++                      ),
++                      reverseDuration: Motion.scaled(
++                        const Duration(milliseconds: 110),
++                      ),
++                      switchInCurve: const Interval(
++                        0.25,
++                        1,
++                        curve: Curves.easeOut,
++                      ),
++                      transitionBuilder: (child, shown) => FadeTransition(
++                        opacity: shown,
++                        child: ScaleTransition(
++                          alignment: Alignment.topCenter,
++                          scale: Tween<double>(
++                            begin: 0.86,
++                            end: 1,
++                          ).animate(shown),
++                          child: child,
++                        ),
++                      ),
++                      // Each face keeps its own size while another replaces
++                      // it.
++                      layoutBuilder: (current, previous) => Stack(
++                        alignment: Alignment.topCenter,
++                        clipBehavior: Clip.none,
++                        children: [...previous, ?current],
++                      ),
++                      child: SizedBox.fromSize(
++                        key: ValueKey((face, notification?.id)),
++                        size: target,
++                        child: content,
++                      ),
++                    ),
++                  ),
++                ),
++              ),
++            ),
++          ),
++        ),
++      ],
++    );
++  }
++
++  Widget _gestures(
++    _IslandFace face,
++    DesktopNotification? notification,
++    Widget child,
++  ) {
++    final controller = ref.read(desktopNotificationsProvider.notifier);
++    void away() {
++      ref.read(hapticsServiceProvider).tick();
++      if (notification != null) {
++        controller.hideBanner(notification.id);
++      } else if (face == _IslandFace.media) {
++        final media = ref.read(mediaPlaybackProvider).value;
++        if (media != null) setState(() => _dismissedTrack = _trackOf(media));
++      } else {
++        _closePlayer();
++        setState(() => _event = null);
++      }
++    }
++
++    return Semantics(
++      container: true,
++      onDismiss: away,
++      child: GestureDetector(
++        behavior: HitTestBehavior.opaque,
++        onTap: () {
++          if (notification != null) {
++            openNotification(ref, notification.id);
++          } else if (face == _IslandFace.media || face == _IslandFace.player) {
++            final box = context.findRenderObject();
++            final screen = box is RenderBox && box.hasSize
++                ? box.size.width
++                : _to.width;
++            _closePlayer();
++            openMediaPlayer(
++              ref,
++              from: Rect.fromLTWH(
++                (screen - _to.width) / 2,
++                0,
++                _to.width,
++                _to.height,
++              ),
++            );
++          }
++        },
++        onLongPress: face == _IslandFace.media ? _openPlayer : null,
++        onPanStart: (_) {
++          _dragX = _dragY = 0;
++          _hide?.cancel();
++        },
++        onPanUpdate: (details) {
++          _dragX += details.delta.dx;
++          _dragY += details.delta.dy;
++        },
++        onPanEnd: (_) {
++          final sideways = _dragX.abs() > _dragY.abs();
++          if (sideways && _dragX.abs() > 40 && notification != null) {
++            controller.dismiss(notification.id);
++          } else if (_dragY < -12 || (sideways && _dragX.abs() > 30)) {
++            away();
++          } else if (_dragY > 12 && face == _IslandFace.media) {
++            _openPlayer();
++          } else if (notification != null) {
++            _arm(notification);
++          }
++        },
++        child: child,
++      ),
++    );
++  }
++}
++
++/// The black shape, drawn at the size the spring is at, with [child] cut to
++/// it. [child] is laid out once per face, never per frame.
++class _IslandShape extends StatelessWidget {
++  const _IslandShape({
++    required this.morph,
++    required this.size,
++    required this.visible,
++    required this.child,
++  });
++
++  final Animation<double> morph;
++  final Size Function() size;
++  final bool visible;
++  final Widget child;
++
++  @override
++  Widget build(BuildContext context) => AnimatedOpacity(
++    // At rest only the camera is there.
++    opacity: visible ? 1 : 0,
++    duration: Motion.scaled(Duration(milliseconds: visible ? 60 : 260)),
++    curve: visible ? Curves.easeOut : const Interval(0.7, 1),
++    child: CustomPaint(
++      painter: _IslandPainter(morph, size),
++      child: ClipPath(clipper: _IslandClipper(morph, size), child: child),
++    ),
++  );
++}
++
++RRect _islandOutline(Size box, Size island) => RRect.fromRectAndRadius(
++  Rect.fromLTWH(
++    (box.width - island.width) / 2,
++    0,
++    island.width,
++    island.height,
++  ),
++  Radius.circular(math.min(island.shortestSide / 2, 34)),
++);
++
++class _IslandPainter extends CustomPainter {
++  _IslandPainter(Animation<double> morph, this.size) : super(repaint: morph);
++
++  final Size Function() size;
++
++  @override
++  void paint(Canvas canvas, Size box) {
++    final outline = _islandOutline(box, size());
++    canvas
++      ..drawRRect(outline, Paint()..color = const Color(0xFF000000))
++      ..drawRRect(
++        outline.deflate(0.3),
++        Paint()
++          ..style = PaintingStyle.stroke
++          ..strokeWidth = 0.6
++          ..color = const Color(0x24FFFFFF),
++      );
++  }
++
++  @override
++  bool shouldRepaint(_IslandPainter old) => true;
++}
++
++class _IslandClipper extends CustomClipper<Path> {
++  _IslandClipper(Animation<double> morph, this.size) : super(reclip: morph);
++
++  final Size Function() size;
++
++  @override
++  Path getClip(Size box) => Path()..addRRect(_islandOutline(box, size()));
++
++  @override
++  bool shouldReclip(_IslandClipper old) => true;
++}
++
++/// The cover on one side of the camera, the music on the other.
++class _IslandTrack extends StatelessWidget {
++  const _IslandTrack({
++    required this.playback,
++    required this.size,
++    required this.playing,
++  });
++
++  final MprisPlaybackState playback;
++  final double size;
++  final bool playing;
++
++  @override
++  Widget build(BuildContext context) => Semantics(
++    label: '${playback.title}, ${playback.artistLabel}',
++    child: Padding(
++      padding: EdgeInsets.symmetric(horizontal: size * 0.16),
++      child: Row(
++        mainAxisAlignment: MainAxisAlignment.spaceBetween,
++        children: [
++          _MediaCardArtwork(
++            key: ValueKey(playback.artUrl),
++            artUrl: playback.artUrl,
++            size: size * 0.7,
++            radius: size * 0.2,
++          ),
++          Padding(
++            padding: EdgeInsets.only(right: size * 0.12),
++            child: _IslandBars(playing: playing, size: size * 0.5),
++          ),
++        ],
++      ),
++    ),
++  );
++}
++
++/// Dancing bars while music plays, dots while it is paused.
++class _IslandBars extends StatefulWidget {
++  const _IslandBars({required this.playing, required this.size});
++
++  final bool playing;
++  final double size;
++
++  @override
++  State<_IslandBars> createState() => _IslandBarsState();
++}
++
++class _IslandBarsState extends State<_IslandBars> {
++  // shortcut: made-up motion, not the song's levels; those need a PipeWire
++  // capture of what plays.
++  final _step = ValueNotifier(0);
++  Timer? _timer;
++
++  void _follow() {
++    _timer?.cancel();
++    // 15 a second is plenty for five bars and lets the panel rest between.
++    _timer = widget.playing && TickerMode.valuesOf(context).enabled
++        ? Timer.periodic(
++            const Duration(milliseconds: 66),
++            (_) => _step.value++,
++          )
++        : null;
++  }
++
++  @override
++  void didChangeDependencies() {
++    super.didChangeDependencies();
++    _follow();
++  }
++
++  @override
++  void didUpdateWidget(_IslandBars oldWidget) {
++    super.didUpdateWidget(oldWidget);
++    if (oldWidget.playing != widget.playing) _follow();
++  }
++
++  @override
++  void dispose() {
++    _timer?.cancel();
++    _step.dispose();
++    super.dispose();
++  }
++
++  @override
++  Widget build(BuildContext context) => RepaintBoundary(
++    child: CustomPaint(
++      size: Size.square(widget.size),
++      painter: _IslandBarsPainter(
++        _step,
++        widget.playing,
++        ShellTheme.of(context).accent,
++      ),
++    ),
++  );
++}
++
++class _IslandBarsPainter extends CustomPainter {
++  _IslandBarsPainter(this.step, this.playing, this.color)
++    : super(repaint: step);
++
++  final ValueNotifier<int> step;
++  final bool playing;
++  final Color color;
++
++  @override
++  void paint(Canvas canvas, Size size) {
++    const count = 5;
++    final width = size.width / (count * 2 - 1);
++    final paint = Paint()..color = color;
++    for (var i = 0; i < count; i++) {
++      final t = step.value * 0.42;
++      final wave =
++          0.5 +
++          0.28 * math.sin(t * (1 + i * 0.23) + i * 1.9) +
++          0.22 * math.sin(t * 1.7 + i * 4.1);
++      final height = playing
++          ? size.height * (0.22 + 0.78 * wave.clamp(0.0, 1.0))
++          : width;
++      canvas.drawRRect(
++        RRect.fromRectAndRadius(
++          Rect.fromCenter(
++            center: Offset(width * (i * 2 + 0.5), size.height / 2),
++            width: width,
++            height: height,
++          ),
++          Radius.circular(width / 2),
++        ),
++        paint,
++      );
++    }
++  }
++
++  @override
++  bool shouldRepaint(_IslandBarsPainter old) =>
++      old.playing != playing || old.color != color;
++}
++
++class _IslandCharging extends StatelessWidget {
++  const _IslandCharging({required this.size, required this.level});
++
++  final double size;
++  final int level;
++
++  @override
++  Widget build(BuildContext context) => Padding(
++    padding: EdgeInsets.symmetric(horizontal: size * 0.42),
++    child: Row(
++      mainAxisAlignment: MainAxisAlignment.spaceBetween,
++      children: [
++        Icon(
++          Icons.bolt_rounded,
++          size: size * 0.66,
++          color: ShellTelemetryColors.charging,
++        ),
++        TweenAnimationBuilder<double>(
++          tween: Tween(begin: 0, end: level / 100),
++          duration: Motion.scaled(const Duration(milliseconds: 900)),
++          curve: Curves.easeOutCubic,
++          builder: (context, value, _) => Text(
++            context.l10n.settingsPercent((value * 100).round()),
++            style: ShellText.cardTitle.copyWith(
++              color: ShellTelemetryColors.charging,
++              fontSize: size * 0.44,
++              height: 1,
++              fontFeatures: const [FontFeature.tabularFigures()],
++            ),
++          ),
++        ),
++      ],
++    ),
++  );
++}
++
++class _IslandNotification extends StatelessWidget {
++  const _IslandNotification({
++    super.key,
++    required this.notification,
++    required this.head,
++    required this.actions,
++    required this.onAction,
++  });
++
++  final DesktopNotification notification;
++
++  /// The height the camera takes.
++  final double head;
++  final List<DesktopNotificationAction> actions;
++  final ValueChanged<String> onAction;
++
++  @override
++  Widget build(BuildContext context) {
++    final title = notification.summary.isEmpty
++        ? notification.appName
++        : notification.summary;
++    Text line(String text, double size, Color color, FontWeight weight, int n) =>
++        Text(
++          text,
++          maxLines: n,
++          overflow: TextOverflow.ellipsis,
++          style: ShellText.base.copyWith(
++            color: color,
++            fontSize: size,
++            fontWeight: weight,
++            height: 1.25,
++          ),
++        );
++    return Semantics(
++      liveRegion: true,
++      child: Padding(
++        padding: EdgeInsets.fromLTRB(18, head - 2, 18, 12),
++        child: Column(
++          crossAxisAlignment: CrossAxisAlignment.stretch,
++          children: [
++            Row(
++              children: [
++                SizedBox.square(
++                  dimension: 44,
++                  child: ClipRRect(
++                    borderRadius: BorderRadius.circular(12),
++                    child: NotificationAppIcon(notification: notification),
++                  ),
++                ),
++                const SizedBox(width: 12),
++                Expanded(
++                  child: Column(
++                    crossAxisAlignment: CrossAxisAlignment.start,
++                    children: [
++                      line(
++                        title,
++                        15,
++                        ShellMediaColors.lightForeground,
++                        FontWeight.w700,
++                        1,
++                      ),
++                      if (notification.body.isNotEmpty)
++                        line(
++                          notification.body,
++                          13,
++                          ShellMediaColors.lightForegroundSecondary,
++                          FontWeight.w400,
++                          2,
++                        ),
++                    ],
++                  ),
++                ),
++              ],
++            ),
++            if (actions.isNotEmpty) ...[
++              const Spacer(),
++              Row(
++                children: [
++                  for (final (index, action) in actions.indexed) ...[
++                    if (index > 0) const SizedBox(width: 8),
++                    Expanded(
++                      child: Semantics(
++                        button: true,
++                        child: GestureDetector(
++                          behavior: HitTestBehavior.opaque,
++                          onTap: () => onAction(action.key),
++                          child: Container(
++                            height: 38,
++                            alignment: Alignment.center,
++                            padding: const EdgeInsets.symmetric(horizontal: 8),
++                            decoration: BoxDecoration(
++                              color: const Color(0x26FFFFFF),
++                              borderRadius: BorderRadius.circular(19),
++                            ),
++                            child: line(
++                              action.label,
++                              13,
++                              ShellMediaColors.lightForeground,
++                              FontWeight.w600,
++                              1,
++                            ),
++                          ),
++                        ),
++                      ),
++                    ),
++                  ],
++                ],
++              ),
++            ],
++          ],
++        ),
++      ),
++    );
++  }
++}
++
++class _IslandPlayer extends ConsumerStatefulWidget {
++  const _IslandPlayer({required this.playback, required this.onTouch});
++
++  final MprisPlaybackState playback;
++  final VoidCallback onTouch;
++
++  @override
++  ConsumerState<_IslandPlayer> createState() => _IslandPlayerState();
++}
++
++class _IslandPlayerState extends ConsumerState<_IslandPlayer> {
++  late final Timer _tick = Timer.periodic(
++    const Duration(milliseconds: 500),
++    (_) => widget.playback.playing && _held == null ? setState(() {}) : null,
++  );
++
++  /// Where a finger holds the bar, until the player answers.
++  double? _held;
++
++  @override
++  void initState() {
++    super.initState();
++    _tick;
++  }
++
++  @override
++  void didUpdateWidget(_IslandPlayer oldWidget) {
++    super.didUpdateWidget(oldWidget);
++    if (widget.playback.observedAt != oldWidget.playback.observedAt) {
++      _held = null;
++    }
++  }
++
++  @override
++  void dispose() {
++    _tick.cancel();
++    super.dispose();
++  }
++
++  @override
++  Widget build(BuildContext context) {
++    final playback = widget.playback;
++    final service = ref.read(mediaPlayerServiceProvider);
++    final l10n = context.l10n;
++    final length = playback.length;
++    final position = _held != null
++        ? length * _held!
++        : playback.positionAt(DateTime.now());
++    Widget button(String label, IconData icon, bool on, Future<void> Function() go, {bool prominent = false}) =>
++        _MediaCardButton(
++          label: label,
++          icon: icon,
++          enabled: on,
++          prominent: prominent,
++          onPressed: () {
++            ref.read(hapticsServiceProvider).tick();
++            widget.onTouch();
++            unawaited(go());
++          },
++        );
++    return Column(
++      crossAxisAlignment: CrossAxisAlignment.stretch,
++      children: [
++        Row(
++          children: [
++            _MediaCardArtwork(
++              key: ValueKey(playback.artUrl),
++              artUrl: playback.artUrl,
++              size: 56,
++              radius: 14,
++            ),
++            const SizedBox(width: 12),
++            Expanded(
++              child: Column(
++                crossAxisAlignment: CrossAxisAlignment.start,
++                children: [
++                  Text(
++                    playback.title.isEmpty ? playback.identity : playback.title,
++                    maxLines: 1,
++                    overflow: TextOverflow.ellipsis,
++                    style: ShellText.cardTitle.copyWith(
++                      color: ShellMediaColors.lightForeground,
++                      fontSize: 16,
++                    ),
++                  ),
++                  const SizedBox(height: 3),
++                  Text(
++                    playback.artistLabel,
++                    maxLines: 1,
++                    overflow: TextOverflow.ellipsis,
++                    style: ShellText.base.copyWith(
++                      color: ShellMediaColors.lightForegroundSecondary,
++                      fontSize: 13,
++                    ),
++                  ),
++                ],
++              ),
++            ),
++            const SizedBox(width: 12),
++            _IslandBars(playing: playback.playing, size: 22),
++          ],
++        ),
++        const SizedBox(height: 4),
++        if (length > Duration.zero)
++          _MediaSeekBar(
++            position: position,
++            length: length,
++            seekable: playback.seekable,
++            onHold: (at) {
++              widget.onTouch();
++              setState(() => _held = at.clamp(0.0, 1.0));
++            },
++            onRelease: () {
++              final held = _held;
++              if (held != null) unawaited(service.seek(length * held));
++            },
++            onStep: (by) => unawaited(
++              service.seek(playback.positionAt(DateTime.now()) + by),
++            ),
++          ),
++        const Spacer(),
++        Row(
++          mainAxisAlignment: MainAxisAlignment.spaceEvenly,
++          children: [
++            button(
++              l10n.mediaPrevious,
++              Icons.skip_previous_rounded,
++              playback.canGoPrevious,
++              service.previous,
++            ),
++            button(
++              playback.playing ? l10n.mediaPause : l10n.mediaPlay,
++              playback.playing
++                  ? Icons.pause_rounded
++                  : Icons.play_arrow_rounded,
++              playback.playing ? playback.canPause : playback.canPlay,
++              service.playPause,
++              prominent: true,
++            ),
++            button(
++              l10n.mediaNext,
++              Icons.skip_next_rounded,
++              playback.canGoNext,
++              service.next,
++            ),
++          ],
++        ),
++      ],
++    );
++  }
++}
+new file mode 100644
