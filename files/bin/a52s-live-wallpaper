@@ -7,9 +7,11 @@ a52s-live-wallpaper mask NAME               track the subject through the video:
 a52s-live-wallpaper frame NAME N FILE       save one frame, and the subject in it as FILE.mask.png
 a52s-live-wallpaper smart PICTURE STROKE OUT   what the stroke was drawn over, cut out along its edges
 a52s-live-wallpaper run                     for the session: keeps the player running"""
-import fcntl, glob, json, os, re, shutil, signal, subprocess, sys, time, zlib
-sys.path.insert(0, '/opt/wallpaper-depth/lib')
-HERE = os.path.dirname(os.path.realpath(__file__)); PLAYER, MODEL = HERE + '/a52s-live-player', os.environ.get('WALLPAPER_DEPTH_MODEL', '/opt/wallpaper-depth/isnet-anime.onnx')
+import fcntl, glob, json, os, re, shutil, signal, subprocess, sys, tempfile, time, zlib
+FIGURE = os.path.join(os.environ.get('XDG_DATA_HOME') or os.path.expanduser('~/.local/share'), 'theme-engine', 'figure')
+if not os.path.exists(FIGURE + '/isnet-anime.onnx'): FIGURE = '/opt/wallpaper-depth'
+sys.path.insert(0, FIGURE + '/lib')
+HERE = os.path.dirname(os.path.realpath(__file__)); PLAYER, MODEL = HERE + '/a52s-live-player', os.environ.get('WALLPAPER_DEPTH_MODEL', FIGURE + '/isnet-anime.onnx')
 HOME = os.path.expanduser('~')
 BASE = os.path.join(os.environ.get('XDG_DATA_HOME') or HOME + '/.local/share', 'denial', 'live')
 CONFIG = os.path.join(os.environ.get('XDG_CONFIG_HOME') or HOME + '/.config', 'denial')
@@ -147,6 +149,25 @@ class Finder:
         return cv2.resize(np.clip((m - .1) / .8, 0, 1), (MW, MH))
 
 
+class SystemFinder:
+    """the same from the wallpaper-depth that Denial's phone system brings, which runs on the graphics chip"""
+    def __init__(self, program): self.program = program
+
+    def __call__(self, rgb):
+        import cv2, numpy as np
+        with tempfile.TemporaryDirectory() as d:
+            cv2.imwrite(d + '/frame.png', rgb[..., ::-1])
+            subprocess.run([self.program, 'mask', d + '/frame.png'], env=os.environ | {'XDG_CACHE_HOME': d}, check=True, capture_output=True)
+            return cv2.resize(cv2.imread(d + '/denial/wallpaper-depth/lock-mask.png', cv2.IMREAD_UNCHANGED)[..., 3].astype(np.float32) / 255, (MW, MH))
+
+
+def finder():
+    """who can find a figure here: ours, the system's, or nobody"""
+    if os.path.exists(MODEL): return Finder
+    theirs = shutil.which('wallpaper-depth')
+    return (lambda: SystemFinder(theirs)) if theirs and os.path.dirname(os.path.realpath(theirs)) != HERE else None
+
+
 def track(grey, keys):
     """The subject in every frame from the frames where it is known. Between two of them it follows the movement from both sides; the nearer one counts more."""
     import cv2, numpy as np
@@ -190,13 +211,13 @@ def mask(name):
     if alive(other): os.kill(other, signal.SIGTERM)  # it works from an older selection
     try:
         progress(d, 0, 'Reading the video'); grey = list(frames(d + '/video.mp4', FW, FH, 'gray', 1)); n = len(grey); keys = {k: v for k, v in key_masks(d).items() if k < n}; begin = 0.
-        if not keys and not os.path.exists(MODEL): return  # nothing painted, and nobody to look for it
-        if info.get('auto', True) and os.path.exists(MODEL):
+        if not keys and not finder(): return  # nothing painted, and nobody to look for it
+        if info.get('auto', True) and finder():
             # the model takes seconds for one picture, so it sees a few of them, away from those drawn by hand
             every = max(6, -(-n // 24)); ask = [t for t in range(0, n, every) if all(abs(t - k) >= every * .6 for k in keys)]; os.makedirs(d + '/found', exist_ok=True)
             missing = [t for t in ask if not os.path.exists(f'{d}/found/{t:05}.npy')]; begin = .7 if missing else 0.
             if missing:
-                find = Finder(); left = set(missing); done = 0
+                find = finder()(); left = set(missing); done = 0
                 for t, rgb in enumerate(frames(d + '/video.mp4', MW, MH, 'rgb24', 3)):
                     if t in left: np.save(f'{d}/found/{t:05}.npy', (find(rgb) * 255).astype(np.uint8)); done += 1; progress(d, .7 * done / len(missing), 'Finding the figure')
                 del find

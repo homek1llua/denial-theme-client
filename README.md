@@ -15,7 +15,7 @@ Needs `denial-plugin-manager`, `patch` and Python 3; the install needs no root. 
 
 | System | Command |
 |---|---|
-| Arch | `sudo pacman -S --needed python-gobject gtk4 libadwaita python-cairo python-numpy python-pillow adwaita-icon-theme librsvg` |
+| Arch (on Denial's phones use the command the installer shows) | `sudo pacman -S --needed python-gobject gtk4 libadwaita python-cairo python-numpy python-pillow adwaita-icon-theme librsvg` |
 | Debian, Ubuntu | `sudo apt install python3-gi python3-gi-cairo gir1.2-gtk-4.0 gir1.2-adw-1 python3-numpy python3-pil adwaita-icon-theme librsvg2-common` |
 | Fedora | `sudo dnf install python3-gobject gtk4 libadwaita python3-cairo python3-numpy python3-pillow adwaita-icon-theme librsvg2` |
 | Alpine | `sudo apk add py3-gobject3 py3-cairo gtk4.0 libadwaita py3-numpy py3-pillow adwaita-icon-theme librsvg` |
@@ -36,8 +36,9 @@ From a terminal, the command is `~/.local/share/theme-engine/package/theme-engin
 device. The installer names them at the end; install them and run it again. They start with the session through autostart,
 which Denial only does with systemd; without it, choose the wallpaper again after a restart.
 
-**The figure in front of the clock:** you can paint it yourself in Theme Studio. Finding it automatically also needs
-`onnxruntime` for Python and the model `isnet-anime.onnx` in `/opt/wallpaper-depth`, which are not included.
+**The figure in front of the clock:** Denial's phone system finds it by itself. Elsewhere you can paint it in Theme Studio, or
+get the finder there (Wallpaper and depth → Find figures automatically; or `theme-engine figure`). That is a one-time
+download of about 300 MB from PyPI and the [rembg](https://github.com/danielgatis/rembg) project.
 
 Not included: the tall clock font. The lock screen's 3D movement needs a Qualcomm sensor and `ssccli`.
 

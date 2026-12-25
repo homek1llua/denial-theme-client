@@ -5,11 +5,12 @@ theme-engine            a small window with the same choices
 theme-engine install    build and use it; also after an update of Denial
 theme-engine off | on   the standard desktop, and back
 theme-engine remove     take everything away again; the themes in ~/.config/denial stay
+theme-engine figure     get what finds the figure in a wallpaper by itself (about 300 MB)
 theme-engine status
 
 Nothing outside your home folder is changed and no root is needed: Denial's own plugin manager builds a changed copy of
 its desktop, and keeps the running one whenever that fails."""
-import fcntl, json, os, platform, shutil, subprocess, sys, tempfile, traceback
+import fcntl, hashlib, json, os, platform, shutil, subprocess, sys, tempfile, traceback, urllib.request
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -19,6 +20,9 @@ STATE = HOME / 'state.json'
 ENTRIES = {'org.themeengine.Installer.desktop': ('Theme Engine', 'Turn the theme engine on, off or remove it', 'window'),
            'org.themeengine.Studio.desktop': ('Theme Studio', 'Icons, colours, fingerprint, battery and animations', 'studio')}
 LOG = Path(os.environ.get('XDG_CACHE_HOME') or Path.home() / '.cache') / 'theme-engine.log'
+# the model that finds figures, from the rembg project
+MODEL = ('https://github.com/danielgatis/rembg/releases/download/v0.0.0/isnet-anime.onnx', 'f15622d853e8260172812b657053460e20806f04b9e05147d49af7bed31a6e99')
+FIGURE = HOME / 'figure'
 # what the two apps need, in a process of its own: a broken library can take Python down with it
 PROBE = '''import sys
 sys.path += ["/opt/theme-studio/lib", "/opt/wallpaper-depth/lib"]  # where a52s-icons looks too
@@ -152,7 +156,45 @@ def here(commands):
         system = platform.freedesktop_os_release()
     except OSError:
         return None
-    return next((commands[n] for n in [system.get('ID', ''), *system.get('ID_LIKE', '').split()] if n in commands), None)
+    how = next((commands[n] for n in [system.get('ID', ''), *system.get('ID_LIKE', '').split()] if n in commands), None)
+    if how and how.startswith('sudo pacman') and shutil.which('pacman'):
+        # only what is lacking: naming ffmpeg where ffmpeg-denial provides it would replace that one
+        *start, first = how.partition('--needed ')
+        lacking = subprocess.run(['pacman', '-T', *first.split()], capture_output=True, text=True).stdout.split()
+        how = ''.join(start) + ' '.join(lacking) if lacking else how
+    return how
+
+
+def figure(say=print):
+    """The model and its libraries, in our own folder. Denial's phone system brings a finder of its own."""
+    if finder := shutil.which('wallpaper-depth'):
+        return say(f'Not needed: this system finds figures itself, with {finder}')
+    if not state():
+        raise Stop('The Theme Engine is not installed.')
+    FIGURE.mkdir(parents=True, exist_ok=True)
+    say('Getting the libraries (about 120 MB)')
+    done = subprocess.run([sys.executable, '-m', 'pip', 'install', '--quiet', '--disable-pip-version-check', '--no-input', '--only-binary=:all:', '--upgrade', '--target', FIGURE / 'lib',
+                           'onnxruntime', 'opencv-python-headless', 'numpy', 'pillow'], capture_output=True, text=True)
+    if done.returncode:
+        if 'No module named pip' in done.stderr:
+            raise Stop('Please install pip first: the package is called python-pip on Arch and Fedora, python3-pip on Debian and Ubuntu.')
+        raise Stop('The libraries could not be installed:\n' + '\n'.join(done.stderr.strip().splitlines()[-4:]))
+    say('Getting the model (176 MB)')
+    url, wanted = MODEL
+    part, model, digest = FIGURE / 'model.part', FIGURE / 'isnet-anime.onnx', hashlib.sha256()
+    try:
+        with urllib.request.urlopen(url, timeout=60) as source, part.open('wb') as to:
+            while piece := source.read(1 << 20):
+                to.write(piece)
+                digest.update(piece)
+    except OSError as error:
+        part.unlink(missing_ok=True)
+        raise Stop(f'The model could not be downloaded: {error}') from None
+    if digest.hexdigest() != wanted:
+        part.unlink()
+        raise Stop('The model arrived damaged. Please try again.')
+    part.rename(model)
+    say('Done. Figures are now found by themselves')
 
 
 def live():
@@ -186,7 +228,7 @@ def launch(name):
     why = missing()
     if not why:
         app = [HERE / 'files/bin/a52s-unlock-animations'] if name == 'studio' else [HERE / 'theme-engine']
-        path = f'{HERE}/files/bin:' + os.environ.get('PATH', '/usr/local/bin:/usr/bin')
+        path = os.environ.get('PATH', '/usr/local/bin:/usr/bin') + f':{HERE}/files/bin'  # last: Denial's phones bring a better wallpaper-depth
         LOG.parent.mkdir(parents=True, exist_ok=True)
         with LOG.open('w') as log:
             code = subprocess.run([sys.executable, *app], env=os.environ | {'PATH': path}, stdout=log, stderr=log).returncode
@@ -355,7 +397,7 @@ if __name__ == '__main__':
     if sys.argv[1:] in (['launch', 'window'], ['launch', 'studio']):
         launch(sys.argv[2])
         sys.exit()
-    if len(sys.argv) > 2 or command not in ('window', 'install', 'off', 'on', 'remove', 'status'):
+    if len(sys.argv) > 2 or command not in ('window', 'install', 'off', 'on', 'remove', 'figure', 'status'):
         sys.exit(__doc__)
     try:
         if command in ('window', 'status'):

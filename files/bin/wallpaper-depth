@@ -4,7 +4,9 @@ Writes lock-mask.png (alpha = subject, same shape as the wallpaper), then lock-m
 wallpaper-depth background: paints the subject of that mask out of its wallpaper as lock-background.jpg, for the picture
 behind a subject that moves with the phone, and says so in lock-mask.json. `mask` does it too."""
 import json, os, sys
-sys.path.insert(0, '/opt/wallpaper-depth/lib')
+figure = os.path.join(os.environ.get('XDG_DATA_HOME') or os.path.expanduser('~/.local/share'), 'theme-engine', 'figure')
+if not os.path.exists(figure + '/isnet-anime.onnx'): figure = '/opt/wallpaper-depth'
+sys.path.insert(0, figure + '/lib')
 out = os.path.join(os.environ.get('XDG_CACHE_HOME') or os.path.expanduser('~/.cache'), 'denial', 'wallpaper-depth')
 
 
@@ -28,6 +30,7 @@ def background():
 
 if sys.argv[1:] == ['background']: sys.exit(background())
 if len(sys.argv) != 3 or sys.argv[1] != 'mask': sys.exit(__doc__)
+if not os.path.exists(os.environ.get('WALLPAPER_DEPTH_MODEL', figure + '/isnet-anime.onnx')): sys.exit('no model: theme-engine figure gets it')
 import numpy as np, onnxruntime as ort
 from PIL import Image, ImageOps
 wallpaper = os.path.abspath(sys.argv[2])
@@ -36,7 +39,7 @@ fit = N / max(image.size); w, h = (max(1, round(s * fit)) for s in image.size)
 x = np.zeros((N, N, 3), np.float32); left, top = (N - w) // 2, (N - h) // 2
 x[top:top + h, left:left + w] = np.asarray(image.resize((w, h), Image.LANCZOS), np.float32) / 255
 o = ort.SessionOptions(); o.intra_op_num_threads = 4; o.enable_cpu_mem_arena = False
-s = ort.InferenceSession(os.environ.get('WALLPAPER_DEPTH_MODEL', '/opt/wallpaper-depth/isnet-anime.onnx'), o, providers=['CPUExecutionProvider'])
+s = ort.InferenceSession(os.environ.get('WALLPAPER_DEPTH_MODEL', figure + '/isnet-anime.onnx'), o, providers=['CPUExecutionProvider'])
 m = s.run(None, {s.get_inputs()[0].name: x.transpose(2, 0, 1)[None]})[0][0, 0][top:top + h, left:left + w]
 m = np.clip((m - .1) / .8, 0, 1)
 found = float((m > .5).mean()) > .01  # otherwise there is no subject, and an empty mask hides nothing

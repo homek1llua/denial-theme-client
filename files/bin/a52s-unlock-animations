@@ -772,6 +772,15 @@ class App(Adw.Application):
         self.live_drop = Adw.ActionRow(title='Delete this live wallpaper', activatable=True, css_classes=['error']); self.live_drop.connect('activated', lambda _: self.live('remove', self.live_name(), done=lambda *_: self.list_walls())); g.add(self.live_drop); page.add(g)
         g = Adw.PreferencesGroup(title='Depth', description='The figure stands in front of the lock screen clock'); r = Adw.SwitchRow(title='Depth effect', active=self.clock['depth']); r.connect('notify::active', lambda r, _: self.set_clock('depth', r.get_active())); g.add(r)
         r = Adw.ActionRow(title='Select the figure yourself', subtitle='Paint what belongs in front, for pictures and videos', activatable=True); r.add_suffix(Gtk.Image(icon_name='go-next-symbolic')); r.connect('activated', lambda _: self.open_cutout()); g.add(r); page.add(g)
+        ours = os.path.dirname(os.path.realpath(__file__)); finder = shutil.which('wallpaper-depth'); get = os.path.join(ours, '../../theme-engine')
+        if finder and os.path.dirname(os.path.realpath(finder)) == ours and os.path.exists(get) and not os.path.exists(os.path.join(os.path.dirname(os.path.dirname(LIVE_DIR)), 'theme-engine/figure/isnet-anime.onnx')):
+            r = Adw.ActionRow(title='Find figures automatically', subtitle='A one-time download of about 300 MB', activatable=True); r.add_suffix(Gtk.Image(icon_name='folder-download-symbolic')); g.add(r)
+            def fetch(_):
+                r.set_sensitive(False); r.set_subtitle('Downloading. You can go on using the app'); p = Gio.Subprocess.new([sys.executable, get, 'figure'], Gio.SubprocessFlags.STDOUT_SILENCE | Gio.SubprocessFlags.STDERR_PIPE)
+                def end(p, result):
+                    _, _, err = p.communicate_utf8_finish(result); ok = p.get_successful(); r.set_sensitive(not ok); r.set_subtitle('Ready. It works on the next wallpaper you choose' if ok else GLib.markup_escape_text((err or '').strip()[-300:] or 'That did not work'))
+                p.communicate_utf8_async(None, None, end)
+            r.connect('activated', fetch)
         self.list_walls(); return page
 
     def list_walls(self):
@@ -939,6 +948,7 @@ class App(Adw.Application):
         path = self.shot_file; self.say('Looking for the figure'); p = Gio.Subprocess.new(['wallpaper-depth', 'mask', path], Gio.SubprocessFlags.NONE)
         def done(p, result):
             if p.wait_finish(result) and p.get_successful() and self.shot_file == path: self.undo_list.append(self.bytes_of(self.mask)); self.mask = self.mask_from(os.path.join(DEPTH, 'lock-mask.png')); self.cut_area.queue_draw()
+            elif not p.get_successful(): self.say('Nothing finds figures here yet. Wallpaper and depth has the download')
         p.wait_async(None, done)
 
     def cut_save(self):
