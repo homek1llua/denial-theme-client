@@ -20,7 +20,9 @@ ENTRIES = {'org.themeengine.Installer.desktop': ('Theme Engine', 'Turn the theme
            'org.themeengine.Studio.desktop': ('Theme Studio', 'Icons, colours, fingerprint, battery and animations', 'studio')}
 LOG = Path(os.environ.get('XDG_CACHE_HOME') or Path.home() / '.cache') / 'theme-engine.log'
 # what the two apps need, in a process of its own: a broken library can take Python down with it
-PROBE = '''import gi, cairo, numpy, PIL
+PROBE = '''import sys
+sys.path += ["/opt/theme-studio/lib", "/opt/wallpaper-depth/lib"]  # where a52s-icons looks too
+import gi, cairo, numpy, PIL
 gi.require_version("Gtk", "4.0"); gi.require_version("Adw", "1")
 from gi.repository import Adw, Gtk, PangoCairo, GdkPixbuf
 gi.require_foreign("cairo")
