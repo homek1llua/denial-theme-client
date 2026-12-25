@@ -1,3 +1,22 @@
+diff --git a/packages/denial_flutter_sdk/lib/src/wallpaper/state/wallpaper_depth.dart b/packages/denial_flutter_sdk/lib/src/wallpaper/state/wallpaper_depth.dart
+index f6a5405..c599e13 100644
+--- a/packages/denial_flutter_sdk/lib/src/wallpaper/state/wallpaper_depth.dart
++++ b/packages/denial_flutter_sdk/lib/src/wallpaper/state/wallpaper_depth.dart
+@@ -130,7 +130,13 @@ class WallpaperDepth extends Notifier<int> {
+   }
+ 
+   static String? _program(RuntimePaths paths) {
+-    for (final directory in (paths.environment['PATH'] ?? '').split(':')) {
++    // Last, so that the system's own program wins over the theme engine's.
++    final home = paths.environment['HOME'] ?? '';
++    final data = paths.environment['XDG_DATA_HOME'] ?? '$home/.local/share';
++    for (final directory in [
++      ...(paths.environment['PATH'] ?? '').split(':'),
++      '$data/theme-engine/package/files/bin',
++    ]) {
+       if (directory.isEmpty) continue;
+       final candidate = p.join(directory, 'wallpaper-depth');
+       final stat = FileStat.statSync(candidate);
 diff --git a/plugins/denial_clock/ui/lib/clock_face.dart b/plugins/denial_clock/ui/lib/clock_face.dart
 index 446f9b4..cc1cdf6 100644
 --- a/plugins/denial_clock/ui/lib/clock_face.dart
@@ -507,7 +526,7 @@ index 8a4f4ae..ec6e578 100644
      NotifierProvider<LockNotificationOpen, String?>(LockNotificationOpen.new);
  
 diff --git a/plugins/denial_desktop/lib/src/widgets/app_flight_layer.dart b/plugins/denial_desktop/lib/src/widgets/app_flight_layer.dart
-index 2091f97..ef5b5a4 100644
+index 2091f97..567ce57 100644
 --- a/plugins/denial_desktop/lib/src/widgets/app_flight_layer.dart
 +++ b/plugins/denial_desktop/lib/src/widgets/app_flight_layer.dart
 @@ -12,7 +12,7 @@ import 'package:denial_flutter_sdk/applications.dart'
@@ -527,15 +546,16 @@ index 2091f97..ef5b5a4 100644
  import 'overview/overview_geometry.dart';
  
  enum _Heading { open, home }
-@@ -82,7 +83,6 @@ class _AppFlightLayerState extends ConsumerState<AppFlightLayer>
+@@ -82,7 +83,7 @@ class _AppFlightLayerState extends ConsumerState<AppFlightLayer>
    bool _started = false;
    Size _size = Size.zero;
    EdgeInsets _padding = EdgeInsets.zero;
 -  double _windowRadius = 0;
++  double _windowScale = 0.5;
  
    Rect get _full => Offset.zero & _size;
  
-@@ -99,6 +99,7 @@ class _AppFlightLayerState extends ConsumerState<AppFlightLayer>
+@@ -99,6 +100,7 @@ class _AppFlightLayerState extends ConsumerState<AppFlightLayer>
    @override
    void initState() {
      super.initState();
@@ -543,15 +563,16 @@ index 2091f97..ef5b5a4 100644
      _drag.addListener(_dragged);
      _shell.deck.recall.addListener(_recalled);
      _shell.deck.presenting.addListener(_deckMoved);
-@@ -125,7 +126,6 @@ class _AppFlightLayerState extends ConsumerState<AppFlightLayer>
+@@ -125,7 +127,7 @@ class _AppFlightLayerState extends ConsumerState<AppFlightLayer>
    void didChangeDependencies() {
      super.didChangeDependencies();
      _padding = MediaQuery.paddingOf(context);
 -    _windowRadius = context.shellTheme.windowRadius;
++    _windowScale = context.shellTheme.windowCornerRadiusScale;
      final size = MediaQuery.sizeOf(context);
      if (size != _size) {
        _size = size;
-@@ -231,14 +231,16 @@ class _AppFlightLayerState extends ConsumerState<AppFlightLayer>
+@@ -231,14 +233,16 @@ class _AppFlightLayerState extends ConsumerState<AppFlightLayer>
  
    _Flight _launch(AppLaunchRequest request) {
      final source = request.sourceRect;
@@ -571,7 +592,7 @@ index 2091f97..ef5b5a4 100644
        anchor: anchor,
        hasIcon: icon != null,
        placeholder: request.targetObjectId == null,
-@@ -271,6 +273,10 @@ class _AppFlightLayerState extends ConsumerState<AppFlightLayer>
+@@ -271,6 +275,10 @@ class _AppFlightLayerState extends ConsumerState<AppFlightLayer>
        flight.handedOver = false;
        return;
      }
@@ -582,7 +603,7 @@ index 2091f97..ef5b5a4 100644
      // Lands it, or leaves the glass fading over the live app.
      flight.rect.value = _full;
      _rebuild();
-@@ -322,14 +328,15 @@ class _AppFlightLayerState extends ConsumerState<AppFlightLayer>
+@@ -322,14 +330,15 @@ class _AppFlightLayerState extends ConsumerState<AppFlightLayer>
          _land(flight, notify: false);
        }
      }
@@ -600,7 +621,7 @@ index 2091f97..ef5b5a4 100644
        hasIcon: icon != null,
        placeholder: false,
        icon: target == null
-@@ -418,12 +425,20 @@ class _AppFlightLayerState extends ConsumerState<AppFlightLayer>
+@@ -418,12 +427,20 @@ class _AppFlightLayerState extends ConsumerState<AppFlightLayer>
    /// Points [flight]'s spring at the screen or at its icon. The spring keeps
    /// its velocity unless [velocity] replaces it.
    void _head(_Flight flight, _Heading heading, {List<double>? velocity}) {
@@ -623,7 +644,7 @@ index 2091f97..ef5b5a4 100644
      flight.rect.animateTo(
        heading == _Heading.open ? _full : flight.anchor,
        withVelocity: velocity == null ? null : _velocityRect(velocity),
-@@ -484,6 +499,7 @@ class _AppFlightLayerState extends ConsumerState<AppFlightLayer>
+@@ -484,6 +501,7 @@ class _AppFlightLayerState extends ConsumerState<AppFlightLayer>
          : ((rect.width - anchor) / (full.width - anchor)).clamp(0.0, 1.0);
      flight.grown = grown;
      _syncLaunchGrowth();
@@ -631,16 +652,16 @@ index 2091f97..ef5b5a4 100644
      // Corners round from the screen's to a card's, as in recents, then to
      // an icon's.
      final cardWidth = _card.width;
-@@ -495,7 +511,7 @@ class _AppFlightLayerState extends ConsumerState<AppFlightLayer>
+@@ -495,7 +513,7 @@ class _AppFlightLayerState extends ConsumerState<AppFlightLayer>
            );
      final radius = lerpDouble(
        rect.shortestSide * HomeTileMetrics.iconRadiusFraction,
 -      _windowRadius * carded,
-+      lerpDouble(look.screenRadius, look.cardRadius, carded)!,
++      lerpDouble(look.screenRadius, look.cardCorners(_windowScale), carded)!,
        _ease(grown / 0.3),
      )!;
      final ready = flight.ready.value.clamp(0.0, 1.0);
-@@ -604,6 +620,14 @@ class _AppFlightLayerState extends ConsumerState<AppFlightLayer>
+@@ -604,6 +622,14 @@ class _AppFlightLayerState extends ConsumerState<AppFlightLayer>
      );
    }
  
@@ -971,10 +992,10 @@ index 25c224b..0239dc1 100644
  }
 diff --git a/plugins/denial_desktop/lib/src/widgets/island.dart b/plugins/denial_desktop/lib/src/widgets/island.dart
 new file mode 100644
-index 0000000..cbbdd1a
+index 0000000..2f260cc
 --- /dev/null
 +++ b/plugins/denial_desktop/lib/src/widgets/island.dart
-@@ -0,0 +1,1040 @@
+@@ -0,0 +1,1042 @@
 +part of 'notification_banner.dart';
 +
 +/// What the island shows, as the Unlock Animations app writes it to
@@ -1031,6 +1052,8 @@ index 0000000..cbbdd1a
 +
 +    load();
 +    try {
++      // On a new system it is not there yet, and nothing could be followed.
++      file.parent.createSync(recursive: true);
 +      _following = file.parent.watch().listen((event) {
 +        final to = event is FileSystemMoveEvent ? event.destination : null;
 +        if (event.path == file.path || to == file.path) load();
@@ -4032,10 +4055,10 @@ index 54e02a2..e04df9f 100644
          locale: locale,
 diff --git a/plugins/denial_desktop/lib/src/widgets/look.dart b/plugins/denial_desktop/lib/src/widgets/look.dart
 new file mode 100644
-index 0000000..03d072e
+index 0000000..57f4951
 --- /dev/null
 +++ b/plugins/denial_desktop/lib/src/widgets/look.dart
-@@ -0,0 +1,139 @@
+@@ -0,0 +1,146 @@
 +import 'dart:async';
 +import 'dart:convert';
 +import 'dart:io';
@@ -4091,6 +4114,11 @@ index 0000000..03d072e
 +  /// The corners of an app in flight and in recents, and of one filling the
 +  /// screen: this phone's own, measured on it, so it meets the edge unseen.
 +  final double cardRadius, screenRadius;
++
++  /// [cardRadius] as Denial's own roundness of panels and windows bends it,
++  /// which is 0.5 when nobody changed it.
++  double cardCorners(double windowScale) =>
++      (cardRadius * windowScale / 0.5).clamp(0.0, 120.0);
 +
 +  /// How apps open and close.
 +  final int openMs, closeMs;
@@ -4166,6 +4194,8 @@ index 0000000..03d072e
 +
 +    load(first: true);
 +    try {
++      // On a new system it is not there yet, and nothing could be followed.
++      file.parent.createSync(recursive: true);
 +      _following = file.parent.watch().listen((event) {
 +        final to = event is FileSystemMoveEvent ? event.destination : null;
 +        if (event.path == file.path || to == file.path) load();
@@ -4253,7 +4283,7 @@ index fef96e7..e762af7 100644
        .read(desktopNotificationsProvider)
        .groups
 diff --git a/plugins/denial_desktop/lib/src/widgets/overview/app_deck_layer.dart b/plugins/denial_desktop/lib/src/widgets/overview/app_deck_layer.dart
-index 98fdcb9..8e410a9 100644
+index 98fdcb9..8a869ff 100644
 --- a/plugins/denial_desktop/lib/src/widgets/overview/app_deck_layer.dart
 +++ b/plugins/denial_desktop/lib/src/widgets/overview/app_deck_layer.dart
 @@ -20,6 +20,7 @@ import 'package:denial_flutter_sdk/rendering.dart';
@@ -4274,7 +4304,7 @@ index 98fdcb9..8e410a9 100644
    Duration? _lastAutoScrollElapsed;
  
    @override
-@@ -205,16 +209,22 @@ class _AppDeckLayerState extends State<AppDeckLayer>
+@@ -205,16 +209,24 @@ class _AppDeckLayerState extends State<AppDeckLayer>
      _indexCards();
      _syncDeckState(notify: false);
      widget.deck.addListener(_update);
@@ -4293,12 +4323,14 @@ index 98fdcb9..8e410a9 100644
        size: MediaQuery.sizeOf(context),
        padding: MediaQuery.paddingOf(context),
 -      windowRadius: theme.windowRadius,
-+      windowRadius: ShellLook.now.value.cardRadius,
++      windowRadius: ShellLook.now.value.cardCorners(
++        theme.windowCornerRadiusScale,
++      ),
 +      screenRadius: ShellLook.now.value.screenRadius,
        switchRadius: theme.scaledRadius(18),
        ltr: Directionality.of(context) == TextDirection.ltr,
      );
-@@ -262,6 +272,7 @@ class _AppDeckLayerState extends State<AppDeckLayer>
+@@ -262,6 +274,7 @@ class _AppDeckLayerState extends State<AppDeckLayer>
      _stopAutoScroll();
      _autoScrollTicker.dispose();
      widget.deck.removeListener(_update);
@@ -4306,7 +4338,7 @@ index 98fdcb9..8e410a9 100644
      for (final pose in _poses.values) {
        pose.dispose();
      }
-@@ -269,6 +280,7 @@ class _AppDeckLayerState extends State<AppDeckLayer>
+@@ -269,6 +282,7 @@ class _AppDeckLayerState extends State<AppDeckLayer>
      _dragTarget.dispose();
      _activePreviewRect.dispose();
      _open.dispose();
@@ -4314,7 +4346,7 @@ index 98fdcb9..8e410a9 100644
      super.dispose();
    }
  
-@@ -1044,6 +1056,23 @@ class _AppDeckLayerState extends State<AppDeckLayer>
+@@ -1044,6 +1058,23 @@ class _AppDeckLayerState extends State<AppDeckLayer>
      return edge + past.sign * stretch * extent / stride;
    }
  
@@ -4338,7 +4370,7 @@ index 98fdcb9..8e410a9 100644
    @override
    Widget build(BuildContext context) {
      if (!_presenting) return const SizedBox.shrink();
-@@ -1096,6 +1125,12 @@ class _AppDeckLayerState extends State<AppDeckLayer>
+@@ -1096,6 +1127,12 @@ class _AppDeckLayerState extends State<AppDeckLayer>
                        fullyOpen: _recentsFullyOpen,
                        occluded: widget.statsOccluded,
                      ),
@@ -4351,7 +4383,7 @@ index 98fdcb9..8e410a9 100644
                    for (final id in _drawn)
                      if ((_cards[id], _poses[id]) case (
                        final card?,
-@@ -1153,6 +1188,7 @@ class _AppDeckLayerState extends State<AppDeckLayer>
+@@ -1153,6 +1190,7 @@ class _AppDeckLayerState extends State<AppDeckLayer>
                            onOpen: widget.onOpenCard,
                            onLeaving: widget.onLeaveCard,
                            onDismissed: widget.onDismissCard,
@@ -4359,7 +4391,7 @@ index 98fdcb9..8e410a9 100644
                            onMoveToDesk: card.isSplit
                                ? null
                                : widget.onMoveWindowToDesk,
-@@ -1788,6 +1824,7 @@ class _DeckCard extends StatefulWidget {
+@@ -1788,6 +1826,7 @@ class _DeckCard extends StatefulWidget {
      required this.onOpen,
      required this.onLeaving,
      required this.onDismissed,
@@ -4367,7 +4399,7 @@ index 98fdcb9..8e410a9 100644
      this.onMoveToDesk,
    });
  
-@@ -1815,6 +1852,9 @@ class _DeckCard extends StatefulWidget {
+@@ -1815,6 +1854,9 @@ class _DeckCard extends StatefulWidget {
  
    /// The thrown card has left the screen: its app(s) close.
    final ValueChanged<MobileDeckCard> onDismissed;
@@ -4377,7 +4409,7 @@ index 98fdcb9..8e410a9 100644
    final ValueChanged<DenialWindow>? onMoveToDesk;
  
    @override
-@@ -1858,6 +1898,7 @@ class _DeckCardState extends State<_DeckCard> with TickerProviderStateMixin {
+@@ -1858,6 +1900,7 @@ class _DeckCardState extends State<_DeckCard> with TickerProviderStateMixin {
      )..addStatusListener(_onExpandStatus);
      _pose = _CardPose(widget.pose, _throw);
      _maybeStartStandaloneExpand();
@@ -4385,7 +4417,7 @@ index 98fdcb9..8e410a9 100644
    }
  
    void _onExpandStatus(AnimationStatus status) {
-@@ -1900,6 +1941,7 @@ class _DeckCardState extends State<_DeckCard> with TickerProviderStateMixin {
+@@ -1900,6 +1943,7 @@ class _DeckCardState extends State<_DeckCard> with TickerProviderStateMixin {
  
    @override
    void dispose() {
@@ -4393,7 +4425,7 @@ index 98fdcb9..8e410a9 100644
      if (_leaving && !_dismissed) {
        // Taken off screen before it got out: the row has closed over it, so
        // its app(s) still close.
-@@ -1955,17 +1997,32 @@ class _DeckCardState extends State<_DeckCard> with TickerProviderStateMixin {
+@@ -1955,17 +1999,32 @@ class _DeckCardState extends State<_DeckCard> with TickerProviderStateMixin {
      // The release's direction comes before distance: thrown back down, a
      // card returns even past the threshold.
      if (flingUp || (passed && !flingDown)) {
@@ -4432,7 +4464,7 @@ index 98fdcb9..8e410a9 100644
    void _settleBack([double velocity = 0]) {
      if (_leaving) return;
      _throw
-@@ -2301,10 +2358,10 @@ class _RecentsStatsDockSlot extends StatelessWidget {
+@@ -2301,10 +2360,10 @@ class _RecentsStatsDockSlot extends StatelessWidget {
    Widget build(BuildContext context) {
      final landscape = geometry.size.width > geometry.size.height;
      final top = geometry.card.bottom + (landscape ? 6.0 : 8.0);
@@ -4447,7 +4479,7 @@ index 98fdcb9..8e410a9 100644
      final availableHeight = math.max(
        0.0,
        geometry.size.height - top - bottomInset,
-@@ -2326,6 +2383,66 @@ class _RecentsStatsDockSlot extends StatelessWidget {
+@@ -2326,6 +2385,66 @@ class _RecentsStatsDockSlot extends StatelessWidget {
    }
  }
  
@@ -5977,10 +6009,10 @@ index 0000000..36e378e
 +}
 diff --git a/plugins/denial_desktop/lib/src/widgets/visualizer.dart b/plugins/denial_desktop/lib/src/widgets/visualizer.dart
 new file mode 100644
-index 0000000..d6d5c00
+index 0000000..fac9deb
 --- /dev/null
 +++ b/plugins/denial_desktop/lib/src/widgets/visualizer.dart
-@@ -0,0 +1,1026 @@
+@@ -0,0 +1,1028 @@
 +import 'dart:async';
 +import 'dart:convert';
 +import 'dart:io';
@@ -6135,6 +6167,8 @@ index 0000000..d6d5c00
 +
 +    load();
 +    try {
++      // On a new system it is not there yet, and nothing could be followed.
++      file.parent.createSync(recursive: true);
 +      _following = file.parent.watch().listen((event) {
 +        final to = event is FileSystemMoveEvent ? event.destination : null;
 +        if (event.path == file.path || to == file.path) load();
