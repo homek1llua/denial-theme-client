@@ -1,0 +1,288 @@
+--- a/plugins/denial_desktop/lib/denial_desktop.dart
++++ b/plugins/denial_desktop/lib/denial_desktop.dart
+@@ -1,6 +1,7 @@
+ @Plugin()
+ library;
+ 
++import 'lock_face.dart' show LockStudio;
+ import 'src/desktop/desktop_workspace.dart' show DesktopMetrics;
+ import 'src/features/default_shell/default_shell_app.dart';
+ import 'src/widgets/lock/encrypted_home_unlock.dart';
+@@ -33,6 +34,7 @@ class ReferenceDesktop implements ShellApplication {
+     this.quickTiles = const [],
+     this.statusMarks = const [],
+     this.lockWidgets = const [],
++    this.lockStudio,
+     this.settingsPages = const [],
+     this.windowRules = const [],
+     this.petHolds,
+@@ -48,6 +50,9 @@ class ReferenceDesktop implements ShellApplication {
+   final List<ShellQuickTile> quickTiles;
+   final List<ShellStatusMark> statusMarks;
+   final List<ShellLockWidget> lockWidgets;
++
++  /// Edits the phone's lock screen. Without one, there is no editor.
++  final LockStudio? lockStudio;
+   final List<ShellSettingsPage> settingsPages;
+   final List<ShellWindowRules> windowRules;
+ 
+@@ -85,6 +90,7 @@ class ReferenceDesktop implements ShellApplication {
+       quickTiles: quickTiles,
+       statusMarks: statusMarks,
+       lockWidgets: lockWidgets,
++      lockStudio: lockStudio,
+       settingsPages: settingsPages,
+       windowRules: windowRules,
+       desktopPetHolds: petHolds,
+new file mode 100644
+--- a/plugins/denial_desktop/lib/src/features/default_shell/default_shell_app.dart
++++ b/plugins/denial_desktop/lib/src/features/default_shell/default_shell_app.dart
+@@ -3,6 +3,7 @@ import 'package:denial_flutter_sdk/surfaces.dart';
+ import 'package:denial_flutter_sdk/dashboard.dart';
+ import 'package:denial_flutter_sdk/status_bar.dart';
+ import 'package:denial_flutter_sdk/launcher.dart';
++import 'package:denial_desktop/lock_face.dart' show LockStudio;
+ import 'package:denial_flutter_sdk/lock_screen.dart';
+ import 'package:denial_flutter_sdk/pets.dart';
+ import 'package:denial_flutter_sdk/plugin_settings.dart';
+@@ -46,6 +47,7 @@ class DenialShellApp extends StatelessWidget {
+     this.quickTiles = const [],
+     this.statusMarks = const [],
+     this.lockWidgets = const [],
++    this.lockStudio,
+     this.settingsPages = const [],
+     this.windowRules = const [],
+     this.desktopPetHolds,
+@@ -63,6 +65,7 @@ class DenialShellApp extends StatelessWidget {
+   final List<ShellQuickTile> quickTiles;
+   final List<ShellStatusMark> statusMarks;
+   final List<ShellLockWidget> lockWidgets;
++  final LockStudio? lockStudio;
+   final List<ShellSettingsPage> settingsPages;
+   final List<ShellWindowRules> windowRules;
+   final ShellPetHolds? desktopPetHolds;
+@@ -81,6 +84,7 @@ class DenialShellApp extends StatelessWidget {
+         quickTilesProvider.overrideWithValue(quickTiles),
+         statusMarksProvider.overrideWithValue(statusMarks),
+         lockWidgetsProvider.overrideWithValue(lockWidgets),
++        lockStudioProvider.overrideWithValue(lockStudio),
+         desktopPetHoldsProvider.overrideWithValue(desktopPetHolds),
+         desktopPetShadowsProvider.overrideWithValue(desktopPetShadows),
+         pluginWindowFrameProvider.overrideWithValue(desktopWindowFrame),
+@@ -93,7 +97,7 @@ class DenialShellApp extends StatelessWidget {
+           content: MobileApplicationScene(),
+           chrome: MobileShellChrome(),
+           overlays: <Widget>[
+-            NotificationBannerLayer(mobile: true),
++            MobileIslandLayer(),
+             MobileWallpaperSelectorLayer(),
+             LockScreenEditorLayer(),
+             PhoneTriggerPointsLayer(),
+--- a/plugins/denial_desktop/lib/src/features/default_shell/panel_composition.dart
++++ b/plugins/denial_desktop/lib/src/features/default_shell/panel_composition.dart
+@@ -2,6 +2,7 @@ import 'package:denial_flutter_sdk/actions.dart';
+ import 'package:denial_flutter_sdk/surfaces.dart';
+ import 'package:denial_flutter_sdk/dashboard.dart';
+ import 'package:denial_flutter_sdk/launcher.dart';
++import 'package:denial_desktop/lock_face.dart' show LockStudio;
+ import 'package:denial_flutter_sdk/lock_screen.dart';
+ import 'package:denial_flutter_sdk/pets.dart';
+ import 'package:denial_flutter_sdk/settings.dart';
+@@ -31,6 +32,7 @@ final quickTilesProvider = Provider<List<ShellQuickTile>>((ref) => const []);
+ 
+ final statusMarksProvider = Provider<List<ShellStatusMark>>((ref) => const []);
+ 
++final lockStudioProvider = Provider<LockStudio?>((ref) => null);
+ final lockWidgetsProvider = Provider<List<ShellLockWidget>>((ref) => const []);
+ 
+ /// Optional pet holds selected by the compiled application. Without one,
+--- /dev/null
++++ b/plugins/denial_desktop/lib/src/widgets/look.dart
+@@ -0,0 +1,139 @@
++import 'dart:async';
++import 'dart:convert';
++import 'dart:io';
++
++import 'package:flutter/painting.dart';
++import 'package:flutter/foundation.dart';
++import 'package:flutter_svg/flutter_svg.dart' show svg;
++
++/// The looks the Theme Studio app picks, from `$XDG_CONFIG_HOME/denial/look.json`.
++@immutable
++class ShellLook {
++  const ShellLook({
++    this.mark = 'ring',
++    this.markFile = '',
++    this.markWhen = 'always',
++    this.markSize = 1,
++    this.markColor = 'white',
++    this.unlock = 'none',
++    this.battery = 'stock',
++    this.batteryPercent = true,
++    this.batteryColor = 'auto',
++    this.icons = 0,
++    this.cardRadius = 52,
++    this.screenRadius = 22,
++    this.openMs = 400,
++    this.closeMs = 460,
++    this.bounce = 0.06,
++    this.appFrom = 'icon',
++  });
++
++  /// The fingerprint mark: `ring`, `none`, `lines`, `ripple`, `orbit`, `halo`,
++  /// `pulse`, `petals`, or `image` for the picture or GIF in [markFile].
++  final String mark, markFile;
++
++  /// When it moves: `always`, on `touch`, or only at the `unlock`, with the
++  /// plain ring until then.
++  final String markWhen;
++  final double markSize;
++
++  /// `white`, `accent` or `#rrggbb`; [batteryColor] also takes `auto` and
++  /// `level`, from red to green.
++  final String markColor, batteryColor;
++
++  /// What plays from the sensor as the phone opens: `none`, `wave`, `sparks`
++  /// or `zoom`.
++  final String unlock;
++  final String battery;
++  final bool batteryPercent;
++
++  /// Counts the icon sets made: the pictures behind the same names changed.
++  final int icons;
++
++  /// The corners of an app in flight and in recents, and of one filling the
++  /// screen: this phone's own, measured on it, so it meets the edge unseen.
++  final double cardRadius, screenRadius;
++
++  /// How apps open and close.
++  final int openMs, closeMs;
++  final double bounce;
++
++  /// Where from: their `icon`, the `middle`, or `below` the screen.
++  final String appFrom;
++
++  static final now = ValueNotifier(const ShellLook());
++  static StreamSubscription<FileSystemEvent>? _following;
++
++  static Color? color(String name, Color accent) => switch (name) {
++    'white' => const Color(0xFFFFFFFF),
++    'accent' => accent,
++    _ when name.length == 7 && name.startsWith('#') => switch (int.tryParse(
++      name.substring(1),
++      radix: 16,
++    )) {
++      final int rgb => Color(0xFF000000 | rgb),
++      _ => null,
++    },
++    _ => null,
++  };
++
++  static void follow() {
++    if (_following != null) return;
++    final env = Platform.environment;
++    final home = env['XDG_CONFIG_HOME'] ?? '${env['HOME']}/.config';
++    final file = File('$home/denial/look.json');
++    void load({bool first = false}) {
++      try {
++        final json = jsonDecode(file.readAsStringSync());
++        if (json is! Map) return;
++        String s(String key, String fallback) =>
++            json[key] is String ? json[key] as String : fallback;
++        double n(String key, double min, double max, double fallback) =>
++            switch (json[key]) {
++              final num v when v.isFinite => v.toDouble().clamp(min, max),
++              _ => fallback,
++            };
++        final icons = json['icons'];
++        final next = ShellLook(
++          mark: s('mark', 'ring'),
++          markFile: s('markFile', ''),
++          markWhen: s('markWhen', 'always'),
++          markSize: n('markSize', 0.5, 2.5, 1),
++          markColor: s('markColor', 'white'),
++          unlock: s('unlock', 'none'),
++          battery: s('battery', 'stock'),
++          batteryPercent: json['batteryPercent'] != false,
++          batteryColor: s('batteryColor', 'auto'),
++          icons: icons is int ? icons : 0,
++          cardRadius: n('cardRadius', 0, 90, 52),
++          screenRadius: n('screenRadius', 0, 60, 22),
++          openMs: n('openMs', 150, 1200, 400).round(),
++          closeMs: n('closeMs', 150, 1200, 460).round(),
++          bounce: n('bounce', 0, 0.5, 0.06),
++          appFrom: s('appFrom', 'icon'),
++        );
++        if (!first && next.icons != now.value.icons) {
++          PaintingBinding.instance.imageCache
++            ..clear()
++            ..clearLiveImages();
++          svg.cache.clear();
++        }
++        now.value = next;
++      } on FileSystemException {
++        // Never set.
++      } on FormatException {
++        // Being written.
++      }
++    }
++
++    load(first: true);
++    try {
++      _following = file.parent.watch().listen((event) {
++        final to = event is FileSystemMoveEvent ? event.destination : null;
++        if (event.path == file.path || to == file.path) load();
++      });
++    } on FileSystemException catch (error) {
++      debugPrint('look: cannot follow its settings: $error');
++    }
++  }
++}
+--- a/plugins/denial_desktop/pubspec.yaml
++++ b/plugins/denial_desktop/pubspec.yaml
+@@ -60,6 +60,10 @@ denial_plugin:
+     label: Lock screen widgets
+     min: 0
+     max: null
++  - contract: package:denial_desktop/lock_face.dart#LockStudio
++    label: Lock screen editor
++    min: 0
++    max: 1
+   - contract: package:denial_flutter_sdk/plugin_settings.dart#ShellSettingsPage
+     label: Settings pages
+     min: 0
+@@ -82,3 +86,5 @@ denial_plugin:
+     max: 1
+ flutter:
+   uses-material-design: true
++  shaders:
++  - shaders/clock_glass.frag
+new file mode 100644
+--- /dev/null
++++ b/plugins/denial_lock_studio/pubspec.yaml
+@@ -0,0 +1,25 @@
++name: denial_lock_studio
++description: Edits the phone's lock screen on the lock screen itself.
++publish_to: none
++version: 0.0.0
++environment:
++  sdk: ^3.13.0
++  flutter: 3.50.3
++dependencies:
++  denial_desktop:
++    path: ../denial_desktop
++  denial_flutter_sdk:
++    path: ../../packages/denial_flutter_sdk
++  denial_sdk:
++    path: ../../packages/denial_sdk
++  flutter:
++    sdk: flutter
++  flutter_riverpod: ^3.3.2
++  material_ui: ^1.14.0
++dev_dependencies:
++  flutter_lints: ^6.0.0
++denial_plugin:
++  schema: 1
++  name: Lock Studio
++  provides:
++    - contract: package:denial_desktop/lock_face.dart#LockStudio

@@ -1,0 +1,369 @@
+--- a/plugins/denial_desktop/lib/src/features/mobile/mobile_launcher_layer.dart
++++ b/plugins/denial_desktop/lib/src/features/mobile/mobile_launcher_layer.dart
+@@ -9,6 +9,7 @@ import '../../launcher/home_surface.dart';
+ import '../../widgets/app_flight_layer.dart' show appLaunchGrowthProvider;
+ import '../../widgets/shade/shade_expansion_motion.dart';
+ import '../../widgets/shade/shade_progress.dart';
++import '../../widgets/unlock_flight.dart';
+ 
+ /// Visibility and interaction policy for the stock launcher feature.
+ class MobileLauncherLayer extends ConsumerWidget {
+@@ -29,6 +30,7 @@ class MobileLauncherLayer extends ConsumerWidget {
+             state.primaryWindow == null || state.homeTransitionActive;
+         return (
+           active: active,
++          locked: state.lockLayerVisible,
+           interactive:
+               active &&
+               !state.launchTransitionActive &&
+@@ -58,7 +60,11 @@ class MobileLauncherLayer extends ConsumerWidget {
+     // Keep the grid mounted while recents and the shade fade its content.
+     // Phase changes alone update interaction/tickers; animation ticks stay
+     // at the renderer and share the existing composited opacity layer.
+-    return ValueListenableBuilder<bool>(
++    return ShadeFlight(
++      shade: shade,
++      home: flags.active,
++      locked: flags.locked,
++      child: ValueListenableBuilder<bool>(
+       valueListenable: overviewPresentationActive,
+       // Home takes touches as soon as nothing above it holds them: while an
+       // app flies back into its icon or recents slides away, so a quick
+@@ -76,6 +82,7 @@ class MobileLauncherLayer extends ConsumerWidget {
+           ),
+         ),
+       ),
++      ),
+     );
+   }
+ }
+--- a/plugins/denial_desktop/lib/src/launcher/widgets/home_grid_page.dart
++++ b/plugins/denial_desktop/lib/src/launcher/widgets/home_grid_page.dart
+@@ -9,6 +9,7 @@ import 'package:denial_flutter_sdk/rendering.dart';
+ import '../home_drag_controller.dart';
+ import '../home_grid_geometry.dart';
+ import '../home_interactions.dart';
++import '../../widgets/unlock_flight.dart';
+ import 'home_tiles.dart';
+ 
+ /// One page of the home grid.
+@@ -292,7 +293,11 @@ class _HomeSlidingTileState extends State<HomeSlidingTile>
+             );
+             // Stationary tiles share their page's single RepaintBoundary so
+             // horizontal page swipes place each page as one cached slice.
+-            if (!look.dragging && !_gliding) return card;
++            if (!look.dragging && !_gliding) {
++              return widget.isThumbnail || widget.inFolder
++                  ? card
++                  : UnlockFlyingTile(drop: item.resizable, child: card);
++            }
+             return CompositedTranslation(
+               translation: _offset,
+               devicePixelRatio: MediaQuery.devicePixelRatioOf(context),
+--- a/plugins/denial_desktop/lib/src/state/app_deck.dart
++++ b/plugins/denial_desktop/lib/src/state/app_deck.dart
+@@ -565,6 +565,7 @@ class DeckGeometry {
+     required this.size,
+     required this.padding,
+     required this.windowRadius,
++    this.screenRadius = 0,
+     required this.switchRadius,
+     required this.ltr,
+   }) : card = centerPreviewRectFor(
+@@ -590,6 +591,9 @@ class DeckGeometry {
+   /// The corners of a recents card.
+   final double windowRadius;
+ 
++  /// The corners of an app that fills the screen: the screen's own.
++  final double screenRadius;
++
+   /// The corners of apps sliding side by side.
+   final double switchRadius;
+   final bool ltr;
+@@ -680,10 +684,10 @@ class DeckGeometry {
+       );
+     }
+     // Sliding apps round their corners as soon as they leave the screen's
+-    // edges, and square them again as they come to rest.
++    // edges, down to the screen's own again as they come to rest.
+     final apart = ((row - row.roundToDouble()).abs() * 8).clamp(0.0, 1.0);
+     final appRadius = math.max(
+-      lerpDouble(0, windowRadius, p)!,
++      lerpDouble(screenRadius, windowRadius, p)!,
+       switchRadius * apart,
+     );
+     return WindowPose(app.shift(Offset(away + aside, 0)), appRadius);
+@@ -695,10 +699,11 @@ class DeckGeometry {
+       other.size == size &&
+       other.padding == padding &&
+       other.windowRadius == windowRadius &&
++      other.screenRadius == screenRadius &&
+       other.switchRadius == switchRadius &&
+       other.ltr == ltr;
+ 
+   @override
+   int get hashCode =>
+-      Object.hash(size, padding, windowRadius, switchRadius, ltr);
++      Object.hash(size, padding, windowRadius, screenRadius, switchRadius, ltr);
+ }
+--- a/plugins/denial_desktop/lib/src/widgets/overview/app_deck_layer.dart
++++ b/plugins/denial_desktop/lib/src/widgets/overview/app_deck_layer.dart
+@@ -20,6 +20,7 @@ import 'package:denial_flutter_sdk/rendering.dart';
+ import 'package:denial_flutter_sdk/shell_theme.dart';
+ 
+ import '../../features/mobile/mobile_split_window_stage.dart';
++import '../look.dart';
+ import 'overview_card_label.dart';
+ import 'overview_chrome.dart';
+ import 'recents_stats_panel.dart';
+@@ -197,6 +198,9 @@ class _AppDeckLayerState extends State<AppDeckLayer>
+       <int, MobileSplitTileTransition>{};
+   int _transitionGeneration = 0;
+   late final Ticker _autoScrollTicker = createTicker(_tickAutoScroll);
++
++  /// Counts presses of "Clear all"; every card on screen leaves on a change.
++  final ValueNotifier<int> _closeAll = ValueNotifier<int>(0);
+   Duration? _lastAutoScrollElapsed;
+ 
+   @override
+@@ -205,16 +209,22 @@ class _AppDeckLayerState extends State<AppDeckLayer>
+     _indexCards();
+     _syncDeckState(notify: false);
+     widget.deck.addListener(_update);
++    ShellLook.now.addListener(_fitGeometry);
+   }
+ 
+   @override
+   void didChangeDependencies() {
+     super.didChangeDependencies();
++    _fitGeometry();
++  }
++
++  void _fitGeometry() {
+     final theme = context.shellTheme;
+     final geometry = DeckGeometry(
+       size: MediaQuery.sizeOf(context),
+       padding: MediaQuery.paddingOf(context),
+-      windowRadius: theme.windowRadius,
++      windowRadius: ShellLook.now.value.cardRadius,
++      screenRadius: ShellLook.now.value.screenRadius,
+       switchRadius: theme.scaledRadius(18),
+       ltr: Directionality.of(context) == TextDirection.ltr,
+     );
+@@ -262,6 +272,7 @@ class _AppDeckLayerState extends State<AppDeckLayer>
+     _stopAutoScroll();
+     _autoScrollTicker.dispose();
+     widget.deck.removeListener(_update);
++    ShellLook.now.removeListener(_fitGeometry);
+     for (final pose in _poses.values) {
+       pose.dispose();
+     }
+@@ -269,6 +280,7 @@ class _AppDeckLayerState extends State<AppDeckLayer>
+     _dragTarget.dispose();
+     _activePreviewRect.dispose();
+     _open.dispose();
++    _closeAll.dispose();
+     super.dispose();
+   }
+ 
+@@ -1044,6 +1056,23 @@ class _AppDeckLayerState extends State<AppDeckLayer>
+     return edge + past.sign * stretch * extent / stride;
+   }
+ 
++  /// Throws every card away: those on screen fly out together, the rest
++  /// close at once.
++  void _closeAllCards() {
++    if (!widget.recents || _dragSession != null) return;
++    _cancelPendingHold();
++    final deck = widget.deck;
++    for (final id in [...deck.order]) {
++      final card = _cards[id];
++      if (card == null || _drawn.contains(id) || deck.leaving.contains(id)) {
++        continue;
++      }
++      widget.onLeaveCard(card);
++      widget.onDismissCard(card);
++    }
++    _closeAll.value++;
++  }
++
+   @override
+   Widget build(BuildContext context) {
+     if (!_presenting) return const SizedBox.shrink();
+@@ -1096,6 +1125,12 @@ class _AppDeckLayerState extends State<AppDeckLayer>
+                       fullyOpen: _recentsFullyOpen,
+                       occluded: widget.statsOccluded,
+                     ),
++                  if (deck.length > 0 && !geometry.isEmpty)
++                    _CloseAllSlot(
++                      geometry: geometry,
++                      opacity: _openAnimation,
++                      onTap: _closeAllCards,
++                    ),
+                   for (final id in _drawn)
+                     if ((_cards[id], _poses[id]) case (
+                       final card?,
+@@ -1153,6 +1188,7 @@ class _AppDeckLayerState extends State<AppDeckLayer>
+                           onOpen: widget.onOpenCard,
+                           onLeaving: widget.onLeaveCard,
+                           onDismissed: widget.onDismissCard,
++                          closeAll: _closeAll,
+                           onMoveToDesk: card.isSplit
+                               ? null
+                               : widget.onMoveWindowToDesk,
+@@ -1788,6 +1824,7 @@ class _DeckCard extends StatefulWidget {
+     required this.onOpen,
+     required this.onLeaving,
+     required this.onDismissed,
++    required this.closeAll,
+     this.onMoveToDesk,
+   });
+ 
+@@ -1815,6 +1852,9 @@ class _DeckCard extends StatefulWidget {
+ 
+   /// The thrown card has left the screen: its app(s) close.
+   final ValueChanged<MobileDeckCard> onDismissed;
++
++  /// Changes when every card is to leave.
++  final ValueListenable<int> closeAll;
+   final ValueChanged<DenialWindow>? onMoveToDesk;
+ 
+   @override
+@@ -1858,6 +1898,7 @@ class _DeckCardState extends State<_DeckCard> with TickerProviderStateMixin {
+     )..addStatusListener(_onExpandStatus);
+     _pose = _CardPose(widget.pose, _throw);
+     _maybeStartStandaloneExpand();
++    widget.closeAll.addListener(_throwAway);
+   }
+ 
+   void _onExpandStatus(AnimationStatus status) {
+@@ -1900,6 +1941,7 @@ class _DeckCardState extends State<_DeckCard> with TickerProviderStateMixin {
+ 
+   @override
+   void dispose() {
++    widget.closeAll.removeListener(_throwAway);
+     if (_leaving && !_dismissed) {
+       // Taken off screen before it got out: the row has closed over it, so
+       // its app(s) still close.
+@@ -1955,17 +1997,32 @@ class _DeckCardState extends State<_DeckCard> with TickerProviderStateMixin {
+     // The release's direction comes before distance: thrown back down, a
+     // card returns even past the threshold.
+     if (flingUp || (passed && !flingDown)) {
+-      _leaving = true;
+-      _exit = -_pose.length;
+-      _throw
+-        ..motion = ShellSprings.cardDismiss
+-        ..animateTo(_exit, withVelocity: velocity);
+-      widget.onLeaving(widget.card);
++      _leave(velocity);
+     } else {
+       _settleBack(velocity);
+     }
+   }
+ 
++  void _leave(double velocity) {
++    _leaving = true;
++    _exit = -_pose.length;
++    _throw
++      ..motion = ShellSprings.cardDismiss
++      ..animateTo(_exit, withVelocity: velocity);
++    widget.onLeaving(widget.card);
++  }
++
++  /// Leaves as if swiped up.
++  void _throwAway() {
++    if (_leaving || widget.dragActive) return;
++    _throw.stop(canceled: true);
++    _pose.length = math.max(
++      1.0,
++      _pose.base.value.rect.bottom + _offscreenMargin,
++    );
++    _leave(-2500);
++  }
++
+   void _settleBack([double velocity = 0]) {
+     if (_leaving) return;
+     _throw
+@@ -2301,10 +2358,10 @@ class _RecentsStatsDockSlot extends StatelessWidget {
+   Widget build(BuildContext context) {
+     final landscape = geometry.size.width > geometry.size.height;
+     final top = geometry.card.bottom + (landscape ? 6.0 : 8.0);
+-    final bottomInset = math.max(
+-      geometry.padding.bottom,
+-      landscape ? 18.0 : 24.0,
+-    );
++    // In portrait "Clear all" stands beneath.
++    final bottomInset = landscape
++        ? math.max(geometry.padding.bottom, 18.0)
++        : _CloseAllSlot.bottomOf(geometry) + _CloseAllSlot.height + 8.0;
+     final availableHeight = math.max(
+       0.0,
+       geometry.size.height - top - bottomInset,
+@@ -2326,6 +2383,66 @@ class _RecentsStatsDockSlot extends StatelessWidget {
+   }
+ }
+ 
++/// Closes every app: under the cards, or in the top corner in landscape,
++/// where they leave no room beneath.
++class _CloseAllSlot extends StatelessWidget {
++  const _CloseAllSlot({
++    required this.geometry,
++    required this.opacity,
++    required this.onTap,
++  });
++
++  static const double height = 38;
++
++  static double bottomOf(DeckGeometry geometry) =>
++      math.max(geometry.padding.bottom, 24.0);
++
++  final DeckGeometry geometry;
++  final Animation<double> opacity;
++  final VoidCallback onTap;
++
++  @override
++  Widget build(BuildContext context) {
++    final landscape = geometry.size.width > geometry.size.height;
++    final colors = context.shellColors;
++    final button = FadeTransition(
++      opacity: opacity,
++      child: Semantics(
++        button: true,
++        child: GestureDetector(
++          behavior: HitTestBehavior.opaque,
++          onTap: onTap,
++          child: Container(
++            height: height,
++            alignment: Alignment.center,
++            padding: const EdgeInsets.symmetric(horizontal: 22),
++            decoration: BoxDecoration(
++              color: colors.surfaceContainerHigh.withValues(alpha: 0.82),
++              borderRadius: BorderRadius.circular(height / 2),
++            ),
++            child: Text(
++              context.l10n.clipboardClearAll,
++              style: TextStyle(
++                color: colors.textPrimary,
++                fontSize: 14,
++                fontWeight: FontWeight.w600,
++                decoration: TextDecoration.none,
++              ),
++            ),
++          ),
++        ),
++      ),
++    );
++    return Positioned(
++      left: landscape ? null : 0,
++      right: landscape ? math.max(geometry.padding.right, 20.0) : 0,
++      top: landscape ? math.max(geometry.padding.top, 12.0) : null,
++      bottom: landscape ? null : bottomOf(geometry),
++      child: Center(widthFactor: 1, heightFactor: 1, child: button),
++    );
++  }
++}
++
+ /// Sends a card's app to the monitor beside the phone.
+ class _MoveToDeskButton extends StatelessWidget {
+   const _MoveToDeskButton({required this.onTap});
+new file mode 100644

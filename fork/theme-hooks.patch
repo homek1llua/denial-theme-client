@@ -1,0 +1,435 @@
+diff --git a/packages/denial_flutter_sdk/lib/fingerprint_mark.dart b/packages/denial_flutter_sdk/lib/fingerprint_mark.dart
+index e69de29..8b41a9d 100644
+--- a/packages/denial_flutter_sdk/lib/fingerprint_mark.dart
++++ b/packages/denial_flutter_sdk/lib/fingerprint_mark.dart
+@@ -0,0 +1,21 @@
++/// Fingerprint mark style and animation.
++library;
++
++import 'package:denial_sdk/composition.dart';
++import 'package:flutter/widgets.dart';
++
++/// Replaces or extends the fingerprint mark appearance.
++///
++/// The host draws the mark area; this contribution supplies the widget.
++/// Only one mark style may be active.
++@ExtensionPoint(cardinality: ContributionCardinality.zeroOrOne)
++abstract interface class ShellFingerprintMark {
++  /// Unique, package-qualified identity.
++  String get id;
++
++  /// The mark widget. Null leaves the stock mark in place.
++  Widget? build(BuildContext context);
++
++  /// Whether this mark wants the unlock animation suppressed.
++  bool get suppressUnlockAnimation;
++}
+\ No newline at end of file
+diff --git a/packages/denial_flutter_sdk/lib/island.dart b/packages/denial_flutter_sdk/lib/island.dart
+index e69de29..9be2448 100644
+--- a/packages/denial_flutter_sdk/lib/island.dart
++++ b/packages/denial_flutter_sdk/lib/island.dart
+@@ -0,0 +1,24 @@
++/// Dynamic island content and behavior.
++library;
++
++import 'package:denial_sdk/composition.dart';
++import 'package:flutter/widgets.dart';
++
++/// Replaces or extends the dynamic island content.
++///
++/// The host draws the island shell; this widget draws what's inside.
++/// Multiple contributions stack; the first non-null wins.
++@ExtensionPoint(cardinality: ContributionCardinality.zeroOrMore)
++abstract interface class ShellIslandContent {
++  /// Unique, package-qualified identity.
++  String get id;
++
++  /// Priority: higher wins when multiple contribute.
++  int get priority;
++
++  /// The island content widget. Null leaves the stock content in place.
++  Widget? build(BuildContext context);
++
++  /// Whether this contribution wants the island expanded on notification.
++  bool get expandOnNotification;
++}
+\ No newline at end of file
+diff --git a/packages/denial_flutter_sdk/lib/lock_clock.dart b/packages/denial_flutter_sdk/lib/lock_clock.dart
+index e69de29..7d1997f 100644
+--- a/packages/denial_flutter_sdk/lib/lock_clock.dart
++++ b/packages/denial_flutter_sdk/lib/lock_clock.dart
+@@ -0,0 +1,24 @@
++/// Clock face replacement for the lock screen.
++library;
++
++import 'package:denial_sdk/composition.dart';
++import 'package:flutter/widgets.dart';
++
++/// Replaces the lock screen clock face with a custom widget.
++///
++/// Only one clock face may be active. The host draws the date and battery
++/// line around it; this widget draws only the time digits.
++@ExtensionPoint(cardinality: ContributionCardinality.zeroOrOne)
++abstract interface class ShellLockClockFace {
++  /// Unique, package-qualified identity.
++  String get id;
++
++  /// The time digits widget. Null leaves the stock clock in place.
++  Widget? build(BuildContext context, DateTime now);
++
++  /// Whether this face wants the date line hidden.
++  bool get hideDate;
++
++  /// Whether this face wants the battery line hidden.
++  bool get hideBattery;
++}
+\ No newline at end of file
+diff --git a/packages/denial_flutter_sdk/lib/music_visualizer.dart b/packages/denial_flutter_sdk/lib/music_visualizer.dart
+index e69de29..0205314 100644
+--- a/packages/denial_flutter_sdk/lib/music_visualizer.dart
++++ b/packages/denial_flutter_sdk/lib/music_visualizer.dart
+@@ -0,0 +1,21 @@
++/// Music visualizer style and rendering.
++library;
++
++import 'package:denial_sdk/composition.dart';
++import 'package:flutter/widgets.dart';
++
++/// Replaces or extends the music visualizer appearance.
++///
++/// The host draws the visualizer area; this contribution supplies the widget.
++/// Only one visualizer style may be active.
++@ExtensionPoint(cardinality: ContributionCardinality.zeroOrOne)
++abstract interface class ShellMusicVisualizer {
++  /// Unique, package-qualified identity.
++  String get id;
++
++  /// The visualizer widget. Null leaves the stock visualizer in place.
++  Widget? build(BuildContext context, List<double> levels);
++
++  /// Whether this visualizer wants the background blurred.
++  bool get blurBackground;
++}
+\ No newline at end of file
+diff --git a/packages/denial_flutter_sdk/lib/notification_banner.dart b/packages/denial_flutter_sdk/lib/notification_banner.dart
+index e69de29..3d82f00 100644
+--- a/packages/denial_flutter_sdk/lib/notification_banner.dart
++++ b/packages/denial_flutter_sdk/lib/notification_banner.dart
+@@ -0,0 +1,21 @@
++/// Notification banner style and animation.
++library;
++
++import 'package:denial_sdk/composition.dart';
++import 'package:flutter/widgets.dart';
++
++/// Replaces or extends the notification banner appearance.
++///
++/// The host draws the banner area; this contribution supplies the widget.
++/// Only one banner style may be active.
++@ExtensionPoint(cardinality: ContributionCardinality.zeroOrOne)
++abstract interface class ShellNotificationBanner {
++  /// Unique, package-qualified identity.
++  String get id;
++
++  /// The banner widget. Null leaves the stock banner in place.
++  Widget? build(BuildContext context, NotificationData data);
++
++  /// Whether this banner wants the shade animation suppressed.
++  bool get suppressShadeAnimation;
++}
+\ No newline at end of file
+diff --git a/packages/denial_flutter_sdk/lib/unlock_animation.dart b/packages/denial_flutter_sdk/lib/unlock_animation.dart
+index e69de29..c879b9a 100644
+--- a/packages/denial_flutter_sdk/lib/unlock_animation.dart
++++ b/packages/denial_flutter_sdk/lib/unlock_animation.dart
+@@ -0,0 +1,33 @@
++/// Unlock animation parameters and path customization.
++library;
++
++import 'package:denial_sdk/composition.dart';
++import 'package:flutter/widgets.dart';
++
++/// Customizes the unlock animation path and timing.
++///
++/// The host draws the animation; this contribution supplies parameters.
++/// Only one animation customization may be active.
++@ExtensionPoint(cardinality: ContributionCardinality.zeroOrOne)
++abstract interface class ShellUnlockAnimation {
++  /// Unique, package-qualified identity.
++  String get id;
++
++  /// Animation duration in milliseconds. Null uses the stock duration.
++  int? get durationMs;
++
++  /// Stagger delay between items in milliseconds. Null uses the stock stagger.
++  int? get staggerMs;
++
++  /// Path type: 'arc', 'spiral', 'wave', 'glitch', 'bounce'. Null uses stock.
++  String? get pathType;
++
++  /// Arc/spiral intensity. Null uses stock.
++  double? get arcIntensity;
++
++  /// Spin rotation in degrees. Null uses stock.
++  double? get spinDegrees;
++
++  /// Final scale factor. Null uses stock.
++  double? get finalScale;
++}
+\ No newline at end of file
+diff --git a/plugins/denial_desktop/lib/denial_desktop.dart b/plugins/denial_desktop/lib/denial_desktop.dart
+index b5eadbf..ab3fb86 100644
+--- a/plugins/denial_desktop/lib/denial_desktop.dart
++++ b/plugins/denial_desktop/lib/denial_desktop.dart
+@@ -17,6 +17,12 @@ import 'package:denial_flutter_sdk/plugin_settings.dart';
+ import 'package:denial_flutter_sdk/status_bar.dart';
+ import 'package:denial_flutter_sdk/window_frames.dart';
+ import 'package:denial_flutter_sdk/window_rules.dart';
++import 'package:denial_flutter_sdk/lock_clock.dart';
++import 'package:denial_flutter_sdk/island.dart';
++import 'package:denial_flutter_sdk/unlock_animation.dart';
++import 'package:denial_flutter_sdk/fingerprint_mark.dart';
++import 'package:denial_flutter_sdk/music_visualizer.dart';
++import 'package:denial_flutter_sdk/notification_banner.dart';
+ import 'package:denial_sdk/composition.dart';
+ import 'package:flutter/widgets.dart';
+ 
+@@ -38,6 +44,12 @@ class ReferenceDesktop implements ShellApplication {
+     this.petHolds,
+     this.petShadows,
+     this.windowFrame,
++    this.lockClockFace,
++    this.islandContent = const [],
++    this.unlockAnimation,
++    this.fingerprintMark,
++    this.musicVisualizer,
++    this.notificationBanner,
+   });
+   final List<ShellSurface> surfaces;
+   final List<ShellWorkArea> workAreas;
+@@ -62,6 +74,24 @@ class ReferenceDesktop implements ShellApplication {
+   /// draws its own border.
+   final ShellWindowFrame? windowFrame;
+ 
++  /// Replaces the lock screen clock face. Without one, the stock clock draws.
++  final ShellLockClockFace? lockClockFace;
++
++  /// Extends or replaces the dynamic island content. Empty leaves stock content.
++  final List<ShellIslandContent> islandContent;
++
++  /// Customizes the unlock animation path and timing. Without one, stock animation.
++  final ShellUnlockAnimation? unlockAnimation;
++
++  /// Replaces the fingerprint mark appearance. Without one, stock mark draws.
++  final ShellFingerprintMark? fingerprintMark;
++
++  /// Replaces the music visualizer style. Without one, stock visualizer draws.
++  final ShellMusicVisualizer? musicVisualizer;
++
++  /// Replaces the notification banner style. Without one, stock banner draws.
++  final ShellNotificationBanner? notificationBanner;
++
+   @override
+   Widget createShell() {
+     // Every frame rectangle the desktop computes follows these margins, so
+@@ -90,6 +120,12 @@ class ReferenceDesktop implements ShellApplication {
+       desktopPetHolds: petHolds,
+       desktopPetShadows: petShadows,
+       desktopWindowFrame: windowFrame,
++      lockClockFace: lockClockFace,
++      islandContent: islandContent,
++      unlockAnimation: unlockAnimation,
++      fingerprintMark: fingerprintMark,
++      musicVisualizer: musicVisualizer,
++      notificationBanner: notificationBanner,
+     );
+   }
+ }
+diff --git a/plugins/denial_desktop/lib/src/features/default_shell/default_shell_app.dart b/plugins/denial_desktop/lib/src/features/default_shell/default_shell_app.dart
+index e53b0ad..ddf22b1 100644
+--- a/plugins/denial_desktop/lib/src/features/default_shell/default_shell_app.dart
++++ b/plugins/denial_desktop/lib/src/features/default_shell/default_shell_app.dart
+@@ -51,6 +51,12 @@ class DenialShellApp extends StatelessWidget {
+     this.desktopPetHolds,
+     this.desktopPetShadows,
+     this.desktopWindowFrame,
++    this.lockClockFace,
++    this.islandContent = const [],
++    this.unlockAnimation,
++    this.fingerprintMark,
++    this.musicVisualizer,
++    this.notificationBanner,
+     super.key,
+   });
+ 
+@@ -69,6 +75,24 @@ class DenialShellApp extends StatelessWidget {
+   final ShellPetShadows? desktopPetShadows;
+   final ShellWindowFrame? desktopWindowFrame;
+ 
++  /// Replaces the lock screen clock face. Without one, the stock clock draws.
++  final ShellLockClockFace? lockClockFace;
++
++  /// Extends or replaces the dynamic island content. Empty leaves stock content.
++  final List<ShellIslandContent> islandContent;
++
++  /// Customizes the unlock animation path and timing. Without one, stock animation.
++  final ShellUnlockAnimation? unlockAnimation;
++
++  /// Replaces the fingerprint mark appearance. Without one, stock mark draws.
++  final ShellFingerprintMark? fingerprintMark;
++
++  /// Replaces the music visualizer style. Without one, stock visualizer draws.
++  final ShellMusicVisualizer? musicVisualizer;
++
++  /// Replaces the notification banner style. Without one, stock banner draws.
++  final ShellNotificationBanner? notificationBanner;
++
+   @override
+   Widget build(BuildContext context) {
+     return ProviderScope(
+@@ -84,6 +108,12 @@ class DenialShellApp extends StatelessWidget {
+         desktopPetHoldsProvider.overrideWithValue(desktopPetHolds),
+         desktopPetShadowsProvider.overrideWithValue(desktopPetShadows),
+         pluginWindowFrameProvider.overrideWithValue(desktopWindowFrame),
++        lockClockFaceProvider.overrideWithValue(lockClockFace),
++        islandContentProvider.overrideWithValue(islandContent),
++        unlockAnimationProvider.overrideWithValue(unlockAnimation),
++        fingerprintMarkProvider.overrideWithValue(fingerprintMark),
++        musicVisualizerProvider.overrideWithValue(musicVisualizer),
++        notificationBannerProvider.overrideWithValue(notificationBanner),
+       ],
+       child: DenialShell(
+         settingsPages: settingsPages,
+diff --git a/plugins/denial_desktop/lib/src/features/default_shell/panel_composition.dart b/plugins/denial_desktop/lib/src/features/default_shell/panel_composition.dart
+index b2227de..cc9f47c 100644
+--- a/plugins/denial_desktop/lib/src/features/default_shell/panel_composition.dart
++++ b/plugins/denial_desktop/lib/src/features/default_shell/panel_composition.dart
+@@ -3,6 +3,12 @@ import 'package:denial_flutter_sdk/surfaces.dart';
+ import 'package:denial_flutter_sdk/dashboard.dart';
+ import 'package:denial_flutter_sdk/launcher.dart';
+ import 'package:denial_flutter_sdk/lock_screen.dart';
++import 'package:denial_flutter_sdk/lock_clock.dart';
++import 'package:denial_flutter_sdk/island.dart';
++import 'package:denial_flutter_sdk/unlock_animation.dart';
++import 'package:denial_flutter_sdk/fingerprint_mark.dart';
++import 'package:denial_flutter_sdk/music_visualizer.dart';
++import 'package:denial_flutter_sdk/notification_banner.dart';
+ import 'package:denial_flutter_sdk/pets.dart';
+ import 'package:denial_flutter_sdk/settings.dart';
+ import 'package:denial_flutter_sdk/status_bar.dart';
+@@ -61,3 +67,21 @@ final desktopWindowFrameProvider = Provider<ShellWindowFrame?>((ref) {
+   );
+   return builtIn ? const BuiltInWindowFrame() : null;
+ });
++
++/// Optional lock clock face plugin selected by the compiled application.
++final lockClockFaceProvider = Provider<ShellLockClockFace?>((ref) => null);
++
++/// Island content contributions selected by the compiled application.
++final islandContentProvider = Provider<List<ShellIslandContent>>((ref) => const []);
++
++/// Optional unlock animation plugin selected by the compiled application.
++final unlockAnimationProvider = Provider<ShellUnlockAnimation?>((ref) => null);
++
++/// Optional fingerprint mark plugin selected by the compiled application.
++final fingerprintMarkProvider = Provider<ShellFingerprintMark?>((ref) => null);
++
++/// Optional music visualizer plugin selected by the compiled application.
++final musicVisualizerProvider = Provider<ShellMusicVisualizer?>((ref) => null);
++
++/// Optional notification banner plugin selected by the compiled application.
++final notificationBannerProvider = Provider<ShellNotificationBanner?>((ref) => null);
+diff --git a/plugins/denial_desktop/lib/src/widgets/fingerprint_mark.dart b/plugins/denial_desktop/lib/src/widgets/fingerprint_mark.dart
+index 25c224b..438ab75 100644
+--- a/plugins/denial_desktop/lib/src/widgets/fingerprint_mark.dart
++++ b/plugins/denial_desktop/lib/src/widgets/fingerprint_mark.dart
+@@ -6,6 +6,8 @@ import 'package:denial_flutter_sdk/state.dart';
+ import 'package:denial_flutter_sdk/tokens.dart';
+ import 'package:denial_flutter_sdk/motion.dart';
+ 
++import '../features/default_shell/panel_composition.dart';
++
+ const double _markOuterRadius = 46.25;
+ const double _markStroke = 8.0;
+ const double _scanningScale = 1.35;
+@@ -93,6 +95,13 @@ class _FingerprintMarkState extends ConsumerState<FingerprintMark>
+ 
+   @override
+   Widget build(BuildContext context) {
++    final mark = ref.watch(fingerprintMarkProvider);
++    if (mark != null) {
++      final custom = mark.build(context);
++      if (custom != null) {
++        return IgnorePointer(child: custom);
++      }
++    }
+     ref.listen<AuthenticationState>(authenticationProvider, (previous, next) {
+       if (previous == null || _shown(previous) != _shown(next)) {
+         _animate(_present, _shown(next));
+diff --git a/plugins/denial_desktop/lib/src/widgets/lock/lock_screen_pane.dart b/plugins/denial_desktop/lib/src/widgets/lock/lock_screen_pane.dart
+index 54e02a2..6c3b967 100644
+--- a/plugins/denial_desktop/lib/src/widgets/lock/lock_screen_pane.dart
++++ b/plugins/denial_desktop/lib/src/widgets/lock/lock_screen_pane.dart
+@@ -836,6 +836,13 @@ class _LiveLockClockBlock extends ConsumerWidget {
+ 
+   @override
+   Widget build(BuildContext context, WidgetRef ref) {
++    final face = ref.watch(lockClockFaceProvider);
++    if (face != null) {
++      final custom = face.build(context, ref.watch(clockProvider).value ?? DateTime.now());
++      if (custom != null) {
++        return IgnorePointer(child: custom);
++      }
++    }
+     final needsClock =
+         parts.contains(HomeClockPart.time) ||
+         parts.contains(HomeClockPart.date);
+diff --git a/plugins/denial_desktop/lib/src/widgets/notification_banner.dart b/plugins/denial_desktop/lib/src/widgets/notification_banner.dart
+index b9e217e..e397824 100644
+--- a/plugins/denial_desktop/lib/src/widgets/notification_banner.dart
++++ b/plugins/denial_desktop/lib/src/widgets/notification_banner.dart
+@@ -43,6 +43,7 @@ import 'package:denial_flutter_sdk/rendering.dart'
+ 
+ import 'shade/shade_backdrop_scene.dart';
+ import '../state/phone_desk.dart';
++import '../features/default_shell/panel_composition.dart';
+ 
+ part 'notification_card.dart';
+ part 'notification_reveal.dart';
+@@ -164,7 +165,7 @@ class NotificationBannerLayer extends ConsumerWidget {
+   }
+ }
+ 
+-class NotificationBannerView extends StatefulWidget {
++class NotificationBannerView extends ConsumerStatefulWidget {
+   const NotificationBannerView({
+     required this.notifications,
+     super.key,
+@@ -189,10 +190,10 @@ class NotificationBannerView extends StatefulWidget {
+   final bool Function(int notificationId, String actionKey)? onAction;
+ 
+   @override
+-  State<NotificationBannerView> createState() => _NotificationBannerViewState();
++  ConsumerState<NotificationBannerView> createState() => _NotificationBannerViewState();
+ }
+ 
+-class _NotificationBannerViewState extends State<NotificationBannerView> {
++class _NotificationBannerViewState extends ConsumerState<NotificationBannerView> {
+   static const int _maxPresentedNotifications =
+       DesktopNotificationsState.maxVisibleBanners * 2;
+ 
+@@ -221,6 +222,13 @@ class _NotificationBannerViewState extends State<NotificationBannerView> {
+ 
+   @override
+   Widget build(BuildContext context) {
++    final banner = ref.watch(notificationBannerProvider);
++    if (banner != null) {
++      final custom = banner.build(context, _displayed.first.notification);
++      if (custom != null) {
++        return IgnorePointer(child: custom);
++      }
++    }
+     final duration = MediaQuery.disableAnimationsOf(context)
+         ? Duration.zero
+         : Motion.notificationBanner;

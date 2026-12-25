@@ -1,0 +1,983 @@
+--- /dev/null
++++ b/plugins/denial_desktop/lib/lock_face.dart
+@@ -0,0 +1,15 @@
++/// The phone's lock screen, for the plugin that edits it.
++library;
++
++import 'package:denial_sdk/composition.dart';
++import 'package:flutter/widgets.dart';
++
++export 'src/widgets/lock/lock_screen_layer.dart'
++    show LockFaceGeometry, LockFacePreview, LockLook;
++
++/// Edits the phone's lock screen. The desktop shows it over everything, only
++/// while the session is unlocked, and takes it away when the phone locks.
++@ExtensionPoint(cardinality: ContributionCardinality.zeroOrOne)
++abstract interface class LockStudio {
++  Widget build(BuildContext context, {required VoidCallback close});
++}
+--- a/plugins/denial_desktop/lib/src/core/shell_secure_stage.dart
++++ b/plugins/denial_desktop/lib/src/core/shell_secure_stage.dart
+@@ -15,6 +15,7 @@ import '../widgets/lock/sim_pin_lock.dart';
+ import 'package:denial_flutter_sdk/motion.dart';
+ 
+ import '../widgets/lock/lock_screen_layer.dart';
++import '../widgets/unlock_flight.dart';
+ 
+ import 'package:denial_flutter_sdk/rendering.dart';
+ 
+@@ -131,8 +132,9 @@ class UnlockTransitionHost extends StatefulWidget {
+ }
+ 
+ class _UnlockTransitionHostState extends State<UnlockTransitionHost>
+-    with SingleTickerProviderStateMixin {
++    with TickerProviderStateMixin {
+   late final AnimationController _controller;
++  late final AnimationController _flight;
+   var _unlockCompletionScheduled = false;
+   var _preparedLockFrame = false;
+   Timer? _darkLock;
+@@ -146,12 +148,37 @@ class _UnlockTransitionHostState extends State<UnlockTransitionHost>
+       value: widget.lockLayerVisible ? 0.0 : 1.0,
+       animationBehavior: AnimationBehavior.preserve,
+     )..addStatusListener(_handleStatus);
++    _flight =
++        MotionController(
++            vsync: this,
++            value: 1.0,
++            animationBehavior: AnimationBehavior.preserve,
++          )
++          ..addListener(() => UnlockFlight.progress.value = _flight.value)
++          ..addStatusListener((status) {
++            if (status == AnimationStatus.completed && !widget.locked) {
++              UnlockFlight.prepared.value = false;
++            }
++          });
++    if (widget.locked) _prepareFlight();
+     _prepareLockFrame();
+   }
+ 
+   @override
+   void didUpdateWidget(covariant UnlockTransitionHost oldWidget) {
+     super.didUpdateWidget(oldWidget);
++    if (!oldWidget.locked && widget.locked) {
++      _flight.value = 1.0;
++      _prepareFlight();
++    } else if (oldWidget.locked &&
++        !widget.locked &&
++        !MediaQuery.disableAnimationsOf(context)) {
++      _flight
++        ..duration = Motion.scaled(
++          Duration(milliseconds: UnlockFlight.style.ms.round()),
++        )
++        ..forward(from: 0.0);
++    }
+     if (!oldWidget.lockLayerVisible &&
+         widget.lockLayerVisible &&
+         widget.lockingDark) {
+@@ -196,6 +223,7 @@ class _UnlockTransitionHostState extends State<UnlockTransitionHost>
+     _controller
+       ..removeStatusListener(_handleStatus)
+       ..dispose();
++    _flight.dispose();
+     super.dispose();
+   }
+ 
+@@ -229,6 +257,13 @@ class _UnlockTransitionHostState extends State<UnlockTransitionHost>
+     );
+   }
+ 
++  // Listeners of the tiles rebuild, which a build may not ask for.
++  void _prepareFlight() => WidgetsBinding.instance.addPostFrameCallback((_) {
++    if (!mounted || !widget.locked) return;
++    UnlockFlight.load();
++    UnlockFlight.prepared.value = true;
++  });
++
+   void _startLock() {
+     _preparedLockFrame = false;
+     if (!widget.animateLock || MediaQuery.disableAnimationsOf(context)) {
+@@ -353,7 +388,8 @@ class _UnlockVerticalStack extends StatelessWidget {
+             children: [
+               OutputRelativeTranslation(
+                 key: const ValueKey<String>('unlock-desktop-stage'),
+-                offsetFactor: lockingDark ? Offset.zero : Offset(0, 1 - slide),
++                // Home waits in place and the lock lifts off it like a curtain.
++                offsetFactor: Offset.zero,
+                 fallbackSize: constraints.biggest,
+                 child: IgnorePointer(
+                   ignoring: currentLockLayer != null,
+@@ -373,7 +409,11 @@ class _UnlockVerticalStack extends StatelessWidget {
+                         child: Stack(
+                           fit: StackFit.expand,
+                           children: [
+-                            if (currentLockLayer != null) backdrop,
++                            if (currentLockLayer != null)
++                              Transform.scale(
++                                scale: lockingDark ? 1 : 1.14 - 0.14 * slide,
++                                child: backdrop,
++                              ),
+                             scene,
+                             chrome,
+                           ],
+@@ -386,13 +426,17 @@ class _UnlockVerticalStack extends StatelessWidget {
+               if (currentLockLayer != null)
+                 OutputRelativeTranslation(
+                   key: const ValueKey<String>('unlock-lock-stage'),
+-                  offsetFactor: Offset(0, -slide),
++                  offsetFactor: UnlockFlight.style.lockOffset(slide),
+                   fallbackSize: constraints.biggest,
+                   // Its own scope, so the prompt's autofocus applies even
+                   // when the desktop scope already holds a focused node.
+                   child: FocusScope(
+                     debugLabel: 'lock-screen',
+-                    child: currentLockLayer,
++                    child: Transform(
++                      alignment: UnlockFlight.style.lockPivot,
++                      transform: UnlockFlight.style.lockTransform(slide),
++                      child: currentLockLayer,
++                    ),
+                   ),
+                 ),
+               if (currentLockLayer != null && overLock != null) overLock!,
+--- /dev/null
++++ b/plugins/denial_desktop/lib/src/widgets/lock/lock_face_preview.dart
+@@ -0,0 +1,101 @@
++part of 'lock_screen_layer.dart';
++
++/// Where the parts of the phone's lock screen stand.
++@immutable
++class LockFaceGeometry {
++  const LockFaceGeometry({
++    required this.screen,
++    required this.clock,
++    required this.date,
++    required this.status,
++  });
++
++  final Size screen;
++
++  /// The digits and the line over them.
++  final Rect clock, date;
++
++  /// The battery line is shown under the date.
++  final bool status;
++}
++
++/// The phone's lock screen as [LockLook] draws it now, for an editor: the
++/// wallpaper, the clock and the subject before it, with [builder]'s frames on
++/// top. It takes no touches itself.
++class LockFacePreview extends ConsumerWidget {
++  const LockFacePreview({super.key, required this.builder});
++
++  final Widget Function(BuildContext context, LockFaceGeometry face) builder;
++
++  @override
++  Widget build(BuildContext context, WidgetRef ref) {
++    LockLook.squeeze = 0;
++    final settings = ref.watch(
++      shellSettingsProvider.select((settings) => settings.lockScreen),
++    );
++    final clock = HomeClockInfo.fromShell(
++      now: ref.watch(clockProvider).value ?? DateTime.now(),
++      locale: ref.watch(clockLocaleProvider),
++      power: ref.watch(effectivePowerStatusProvider),
++      weather:
++          ref.watch(weatherProvider).value ?? ShellWeatherSnapshot.unavailable,
++      temperatureUnit: ref.watch(
++        shellSettingsProvider.select(
++          (settings) => settings.localization.temperatureUnit,
++        ),
++      ),
++    );
++    return LayoutBuilder(
++      builder: (context, constraints) {
++        final screen = constraints.biggest;
++        final face = _MobileFace.of(screen, settings, padReserved: false);
++        final look = LockLook.now, status = settings.showSystemStatus;
++        Widget block(Set<HomeClockPart> parts) => _LockClockBlock(
++          clock: clock,
++          desktop: false,
++          tablet: face.tablet,
++          style: settings.clockStyle,
++          scale: face.scale,
++          scaleAlignment: face.scaleAlignment,
++          showSystemStatus: status,
++          block: face.clock,
++          parts: parts,
++        );
++        final top = face.clock.top;
++        return Stack(
++          fit: StackFit.expand,
++          children: [
++            // Built anew with each design.
++            // ignore: prefer_const_constructors
++            _LockBackdrop(moves: true),
++            IgnorePointer(child: Stack(children: [block(const {HomeClockPart.time})])),
++            // ignore: prefer_const_constructors
++            if (look.depth) _LockDepthForeground(moves: true),
++            IgnorePointer(
++              child: Stack(
++                children: [
++                  block(const {HomeClockPart.date}),
++                  block(const {HomeClockPart.status}),
++                ],
++              ),
++            ),
++            builder(
++              context,
++              LockFaceGeometry(
++                screen: screen,
++                clock: look.box(screen, status).shift(Offset(0, top)),
++                date: Rect.fromLTWH(
++                  LockLook.side,
++                  top,
++                  screen.width - 2 * LockLook.side,
++                  LockLook.dateLine,
++                ),
++                status: status,
++              ),
++            ),
++          ],
++        );
++      },
++    );
++  }
++}
+--- a/plugins/denial_desktop/lib/src/widgets/lock/lock_screen_background.dart
++++ b/plugins/denial_desktop/lib/src/widgets/lock/lock_screen_background.dart
+@@ -1,12 +1,16 @@
+ part of 'lock_screen_layer.dart';
+ 
+ class _LockBackdrop extends ConsumerWidget {
+-  const _LockBackdrop({this.output});
++  const _LockBackdrop({this.output, this.moves = false});
+ 
+   final DisplayOutput? output;
+ 
++  /// Follows the phone's tilt, with the gap behind the figure filled in.
++  final bool moves;
++
+   @override
+   Widget build(BuildContext context, WidgetRef ref) {
++    final tilt = moves ? LockLook.now.tilt : 0.0;
+     final settings = ref.watch(
+       shellSettingsProvider.select((value) => value.lockScreen),
+     );
+@@ -39,7 +43,9 @@ class _LockBackdrop extends ConsumerWidget {
+                 sigmaY: settings.blurRadius,
+                 tileMode: TileMode.clamp,
+               ),
+-              child: custom == null
++              child: tilt > 0 && !client
++                  ? _FilledWallpaper(fallback: desktopWallpaper)
++                  : custom == null
+                   ? desktopWallpaper
+                   : LayoutBuilder(
+                       builder: (context, constraints) => Image(
+@@ -67,13 +73,21 @@ class _LockBackdrop extends ConsumerWidget {
+       ),
+     );
+     if (!client) {
+-      return backdrop;
++      return TiltShift(
++        strength: tilt,
++        depth: TiltShift.back,
++        child: backdrop,
++      );
+     }
+     return Stack(
+       fit: StackFit.expand,
+       children: [
+         backdrop,
+-        const MobileWallpaperClient(),
++        TiltShift(
++          strength: tilt,
++          depth: TiltShift.back,
++          child: const MobileWallpaperClient(),
++        ),
+         CustomPaint(
+           painter: _LockFillPainter(
+             color: ShellMediaColors.darkness.withValues(
+@@ -86,6 +100,77 @@ class _LockBackdrop extends ConsumerWidget {
+   }
+ }
+ 
++/// The lock wallpaper with the figure painted out, so that nothing shows
++/// double when the figure moves before it; the wallpaper itself until
++/// `wallpaper-depth` has made that picture.
++class _FilledWallpaper extends ConsumerStatefulWidget {
++  const _FilledWallpaper({required this.fallback});
++
++  final Widget fallback;
++
++  @override
++  ConsumerState<_FilledWallpaper> createState() => _FilledWallpaperState();
++}
++
++class _FilledWallpaperState extends ConsumerState<_FilledWallpaper> {
++  @override
++  void initState() {
++    super.initState();
++    _LockDepthMaskCache.addListener(_changed);
++  }
++
++  @override
++  void dispose() {
++    _LockDepthMaskCache.removeListener(_changed);
++    super.dispose();
++  }
++
++  void _changed() {
++    if (mounted) setState(() {});
++  }
++
++  @override
++  Widget build(BuildContext context) {
++    final lock = ref.watch(
++      shellSettingsProvider.select((settings) => settings.lockScreen),
++    );
++    final (resource, alignment, zoom) = _lockWallpaper(context, ref, lock);
++    final file = resource.kind == WallpaperResourceKind.file;
++    _LockDepthMaskCache.sourceFor(
++      file ? resource.path : null,
++      ref.watch(wallpaperDepthProvider),
++      ref.read(runtimePathsProvider),
++    );
++    final filled = LockLook.now.depth ? _LockDepthMaskCache.background : null;
++    if (filled == null) {
++      return WallpaperResource.fromPersistenceValue(lock.wallpaper) == null
++          ? widget.fallback
++          : Image(
++              image: wallpaperImageProvider(
++                resource,
++                targetPixelSize:
++                    MediaQuery.sizeOf(context) *
++                    MediaQuery.devicePixelRatioOf(context),
++              ),
++              fit: BoxFit.cover,
++              errorBuilder: (_, _, _) => widget.fallback,
++            );
++    }
++    return ClipRect(
++      child: Transform.scale(
++        scale: zoom,
++        alignment: alignment,
++        child: RawImage(
++          image: filled,
++          fit: BoxFit.cover,
++          alignment: alignment,
++          filterQuality: FilterQuality.medium,
++        ),
++      ),
++    );
++  }
++}
++
+ /// Uses round-rect geometry with an imperceptible radius so the backdrop obeys
+ /// lock-stage transforms without entering Impeller's UberSDF rect path.
+ class _LockFillPainter extends CustomPainter {
+@@ -299,6 +384,17 @@ class _MobileFace {
+     required bool padReserved,
+   }) {
+     final style = settings.clockStyle;
++    if (LockLook.now.big && !isTablet(size)) {
++      return _MobileFace._(
++        area: Offset.zero & size,
++        pad: null,
++        clock: LockLook.shownBlock(size, settings.showSystemStatus),
++        scale: 1,
++        scaleAlignment: Alignment.topCenter,
++        detailsAbove: 0,
++        tablet: false,
++      );
++    }
+     if (!isTablet(size)) {
+       final (top, height, alignment) = switch (style) {
+         LockClockStyle.classic => (
+@@ -513,6 +609,7 @@ class _MobileFace {
+ 
+ class _LockClockBlock extends StatelessWidget {
+   const _LockClockBlock({
++    this.motion,
+     required this.clock,
+     required this.desktop,
+     this.tablet = false,
+@@ -530,6 +627,7 @@ class _LockClockBlock extends StatelessWidget {
+   });
+ 
+   final HomeClockInfo clock;
++  final ValueListenable<Offset>? motion;
+   final bool desktop;
+   final bool tablet;
+   final LockClockStyle style;
+@@ -549,6 +647,16 @@ class _LockClockBlock extends StatelessWidget {
+ 
+   @override
+   Widget build(BuildContext context) {
++    if (LockLook.now.big && !desktop && !tablet && this.block != null) {
++      return _BigLockClock(
++        clock: clock,
++        block: this.block!,
++        showStatus: showSystemStatus,
++        caption: caption,
++        parts: parts,
++        motion: motion,
++      );
++    }
+     final size = MediaQuery.sizeOf(context);
+     final block =
+         this.block ??
+@@ -648,6 +756,48 @@ class _LockGlyph extends StatelessWidget {
+   }
+ }
+ 
++/// Opens the camera app once the phone is unlocked.
++class _LockCameraButton extends StatelessWidget {
++  const _LockCameraButton({required this.area, required this.onTap});
++
++  static final bool installed = File(
++    '/usr/local/bin/a52s-camera',
++  ).existsSync();
++
++  final Rect area;
++  final VoidCallback onTap;
++
++  @override
++  Widget build(BuildContext context) {
++    final size = MediaQuery.sizeOf(context);
++    return Positioned(
++      right: size.width - area.right + 24,
++      bottom: size.height - area.bottom + 36,
++      width: 52,
++      height: 52,
++      child: Semantics(
++        button: true,
++        label: 'Camera',
++        child: GestureDetector(
++          behavior: HitTestBehavior.opaque,
++          onTap: onTap,
++          child: const DecoratedBox(
++            decoration: BoxDecoration(
++              shape: BoxShape.circle,
++              color: Color(0x59000000),
++            ),
++            child: Icon(
++              Icons.photo_camera_rounded,
++              size: 24,
++              color: ShellMediaColors.lightForeground,
++            ),
++          ),
++        ),
++      ),
++    );
++  }
++}
++
+ /// The swipe-up pill of the mobile face: as wide as the navigation pill and
+ /// centred where it sits. It stays put and fades out as the face is swiped
+ /// away.
+@@ -747,6 +897,9 @@ class _LockDepthMaskCache {
+   static int? _masks;
+   static int _generation = 0;
+   static ui.Image? _source;
++
++  /// The wallpaper without its subject, when there is one.
++  static ui.Image? background;
+   static bool _sourceLoaded = false;
+   static Future<void>? _loadFuture;
+   static final Map<int, ui.Image> _baked = <int, ui.Image>{};
+@@ -790,8 +943,8 @@ class _LockDepthMaskCache {
+     }
+     if (wallpaper != _wallpaper || masks != _masks) {
+       _generation++;
+-      final stale = <ui.Image>[?_source, ..._baked.values];
+-      _source = null;
++      final stale = <ui.Image>[?_source, ?background, ..._baked.values];
++      _source = background = null;
+       _sourceLoaded = false;
+       _loadFuture = null;
+       _baked.clear();
+@@ -813,7 +966,7 @@ class _LockDepthMaskCache {
+     RuntimePaths runtimePaths,
+     int generation,
+   ) async {
+-    ui.Image? image;
++    ui.Image? image, filled;
+     try {
+       final directory = wallpaperDepthDirectory(runtimePaths);
+       final sidecar = jsonDecode(
+@@ -825,15 +978,24 @@ class _LockDepthMaskCache {
+         );
+         image = (await codec.getNextFrame()).image;
+         codec.dispose();
++        if (sidecar['background'] == true) {
++          final codec = await ui.instantiateImageCodec(
++            await File('$directory/lock-background.jpg').readAsBytes(),
++          );
++          filled = (await codec.getNextFrame()).image;
++          codec.dispose();
++        }
+       }
+     } on Object {
+-      image = null;
++      // The figure can still stand before the picture as it is.
+     }
+     if (generation != _generation) {
+       image?.dispose();
++      filled?.dispose();
+       return;
+     }
+     _source = image;
++    background = filled;
+     _sourceLoaded = true;
+     _loadFuture = null;
+     _notify();
+@@ -941,7 +1103,14 @@ class _LockDepthMaskCache {
+ /// again, kept where the mask is, with the mask blurred like the backdrop:
+ /// away from the clock it matches the backdrop under it exactly.
+ class _LockDepthForeground extends ConsumerStatefulWidget {
+-  const _LockDepthForeground({this.spread = 0.0, this.warmOnly = false});
++  const _LockDepthForeground({
++    this.spread = 0.0,
++    this.warmOnly = false,
++    this.moves = false,
++  });
++
++  /// Follows the phone's tilt, against the wallpaper.
++  final bool moves;
+ 
+   /// Blur beyond the backdrop's, in logical pixels: a spread mask lights
+   /// the scene around the subject instead of cutting the subject out.
+@@ -1016,9 +1185,28 @@ class _LockDepthForegroundState extends ConsumerState<_LockDepthForeground> {
+     final settings = ref.watch(
+       shellSettingsProvider.select((value) => value.lockScreen),
+     );
+-    // The cut belongs to the shell's picture, not to a wallpaper client's.
++    // The cut belongs to the shell's picture. A wallpaper client brings its
++    // own, frame by frame, and the light around the subject belongs to the
++    // still always-on picture only.
+     if (ref.watch(mobileWallpaperClientProvider) != null) {
+-      return const SizedBox.shrink();
++      if (widget.warmOnly ||
++          widget.spread > 0 ||
++          ref.watch(mobileWallpaperSubjectProvider) == null) {
++        return const SizedBox.shrink();
++      }
++      // The client dims it like the wallpaper: filters here do not reach its
++      // texture.
++      // A video has nothing painted behind its figure, so both go together
++      // and only the clock stands between them.
++      return IgnorePointer(
++        child: TiltShift(
++          strength: widget.moves ? LockLook.now.tilt : 0,
++          depth: TiltShift.back,
++          child: const RepaintBoundary(
++            child: MobileWallpaperClient(subject: true),
++          ),
++        ),
++      );
+     }
+     final outputName = ref.watch(
+       sceneDisplayLayoutProvider(ShellPart.of(context))
+@@ -1079,11 +1267,17 @@ class _LockDepthForegroundState extends ConsumerState<_LockDepthForeground> {
+         final ty =
+             (size.height - source.height * cover) * (alignment.y + 1) / 2;
+         return IgnorePointer(
+-          child: RepaintBoundary(
+-            child: ShaderMask(
+-              blendMode: BlendMode.dstIn,
+-              shaderCallback: _shaderCallbackFor(mask, cover, tx, ty),
+-              child: const _LockBackdrop(),
++          child: TiltShift(
++            strength: widget.moves ? LockLook.now.tilt : 0,
++            depth: _LockDepthMaskCache.background == null
++                ? TiltShift.back
++                : TiltShift.front,
++            child: RepaintBoundary(
++              child: ShaderMask(
++                blendMode: BlendMode.dstIn,
++                shaderCallback: _shaderCallbackFor(mask, cover, tx, ty),
++                child: const _LockBackdrop(),
++              ),
+             ),
+           ),
+         );
+--- a/plugins/denial_desktop/lib/src/widgets/lock/lock_screen_editor.dart
++++ b/plugins/denial_desktop/lib/src/widgets/lock/lock_screen_editor.dart
+@@ -8,6 +8,9 @@ part of 'lock_screen_layer.dart';
+ class LockScreenEditorLayer extends ConsumerStatefulWidget {
+   const LockScreenEditorLayer({super.key});
+ 
++  /// Raised by the lock screen once it is unlocked.
++  static final wanted = ValueNotifier<int>(0);
++
+   @override
+   ConsumerState<LockScreenEditorLayer> createState() =>
+       _LockScreenEditorLayerState();
+@@ -18,7 +21,7 @@ class _LockScreenEditorLayerState extends ConsumerState<LockScreenEditorLayer> {
+   static const double _snapDistance = 24.0;
+ 
+   late final StreamSubscription<DenialShellActionEvent> _shellActions;
+-  bool _open = false;
++  bool _open = false, _waiting = false;
+ 
+   LockPadSide _padSide = LockPadSide.right;
+   double _clockX = 0.5;
+@@ -38,10 +41,18 @@ class _LockScreenEditorLayerState extends ConsumerState<LockScreenEditorLayer> {
+     _shellActions = ref.read(denialBridgeProvider).shellActions.listen((event) {
+       if (event.action == DenialShellAction.lockScreenEditor) _start();
+     });
++    LockScreenEditorLayer.wanted.addListener(_wanted);
++  }
++
++  /// The lock still has to leave the screen.
++  void _wanted() {
++    _waiting = ref.read(referenceShellProvider).lockLayerVisible;
++    if (!_waiting) _start();
+   }
+ 
+   @override
+   void dispose() {
++    LockScreenEditorLayer.wanted.removeListener(_wanted);
+     unawaited(_shellActions.cancel());
+     super.dispose();
+   }
+@@ -60,6 +71,8 @@ class _LockScreenEditorLayerState extends ConsumerState<LockScreenEditorLayer> {
+   }
+ 
+   void _close() {
++    // What the phone's editor did not save.
++    if (_open) LockLook.load();
+     if (mounted) setState(() => _open = false);
+   }
+ 
+@@ -159,7 +172,12 @@ class _LockScreenEditorLayerState extends ConsumerState<LockScreenEditorLayer> {
+     ref.listen<bool>(
+       referenceShellProvider.select((state) => state.lockLayerVisible),
+       (_, locked) {
+-        if (locked) _close();
++        if (locked) {
++          _close();
++        } else if (_waiting) {
++          _waiting = false;
++          _start();
++        }
+       },
+     );
+     if (!_open) return const SizedBox.shrink();
+@@ -177,6 +195,10 @@ class _LockScreenEditorLayerState extends ConsumerState<LockScreenEditorLayer> {
+           child: LayoutBuilder(
+             builder: (context, constraints) {
+               _size = constraints.biggest;
++              final studio = ref.watch(lockStudioProvider);
++              if (studio != null && !_MobileFace.isTablet(_size)) {
++                return studio.build(context, close: _close);
++              }
+               final (clockStyle, clockScale) = ref.watch(
+                 shellSettingsProvider.select(
+                   (settings) => (
+--- a/plugins/denial_desktop/lib/src/widgets/lock/lock_screen_layer.dart
++++ b/plugins/denial_desktop/lib/src/widgets/lock/lock_screen_layer.dart
+@@ -1,16 +1,18 @@
+ import 'package:denial_desktop/src/state/reference_shell_metrics.dart';
+ import 'package:denial_desktop/src/state/reference_shell_profile.dart';
+ 
+-import 'dart:async' show StreamSubscription, Timer, unawaited;
+-import 'dart:convert' show jsonDecode;
++import 'dart:async'
++    show Completer, StreamSubscription, Timer, scheduleMicrotask, unawaited;
++import 'dart:convert' show JsonEncoder, jsonDecode;
+ import 'dart:io'
+-    show Directory, File, FileSystemEvent, FileSystemMoveEvent, Platform;
++    show Directory, File, FileSystemEvent, FileSystemMoveEvent, Platform, FileSystemException;
++import 'dart:isolate' show Isolate;
+ import 'dart:math' as math;
+ import 'dart:ui' as ui;
+ import 'dart:ui' show ImageFilter, TileMode;
+ 
+ import 'package:material_ui/material_ui.dart' show Icons;
+-import 'package:flutter/foundation.dart' show ValueListenable;
++import 'package:flutter/foundation.dart' show ValueListenable, listEquals;
+ import 'package:flutter/gestures.dart'
+     show GestureDisposition, PointerEvent, PointerUpEvent, TapGestureRecognizer;
+ import 'package:flutter/scheduler.dart';
+@@ -21,6 +23,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
+ import 'package:denial_flutter_sdk/input.dart';
+ import 'package:denial_flutter_sdk/applications.dart';
+ 
++import 'package:denial_desktop/lock_face.dart' show LockStudio;
+ import 'package:denial_flutter_sdk/lock_screen.dart' show ShellLockWidget;
+ 
+ import '../../features/default_shell/panel_composition.dart';
+@@ -56,8 +59,15 @@ import 'package:denial_flutter_sdk/wallpaper.dart'
+ import '../../state/notification_groups.dart';
+ import '../edge_panel_layer.dart';
+ import '../fingerprint_mark.dart';
++import '../look.dart' show ShellLook;
+ import '../mobile_ui_metrics.dart';
+ import '../notification_banner.dart';
++import '../tilt.dart';
++import '../unlock_flight.dart';
++import '../visualizer.dart' show LockVisualizer;
++import 'glass_digits.dart';
++import 'package:denial_flutter_sdk/theme.dart'
++    show ShellGlassConfiguration, ShellTransparencyMode;
+ 
+ import 'package:denial_flutter_sdk/effects.dart' show ShellBackdropBlur;
+ import 'package:denial_flutter_sdk/rendering.dart';
+@@ -70,8 +80,10 @@ import '../../features/mobile/mobile_wallpaper_client.dart';
+ import '../../state/phone_desk.dart';
+ import '../../state/reference_shell_controller.dart';
+ 
++part 'big_clock.dart';
+ part 'lock_ambient_picture.dart';
+ part 'lock_authentication_panels.dart';
++part 'lock_face_preview.dart';
+ part 'lock_pin_stage.dart';
+ part 'lock_screen_editor.dart';
+ part 'lock_screen_background.dart';
+@@ -208,6 +220,7 @@ class _LockScreenLayerState extends ConsumerState<LockScreenLayer>
+   }
+ 
+   void _ambientStatusChanged(AnimationStatus status) {
++    Tilt.now.paused = !_ambient.isDismissed;
+     final shown = status != AnimationStatus.dismissed;
+     if (shown != _ambientShown) {
+       setState(() => _ambientShown = shown);
+@@ -327,6 +340,7 @@ class _LockScreenLayerState extends ConsumerState<LockScreenLayer>
+ 
+   @override
+   void dispose() {
++    Tilt.now.paused = false;
+     _tuning.removeListener(_tuningChanged);
+     _tuning.dispose();
+     _ambientChanges?.cancel();
+@@ -386,7 +400,10 @@ class _LockScreenLayerState extends ConsumerState<LockScreenLayer>
+             scene = Stack(
+               fit: StackFit.expand,
+               children: [
+-                const _LockBackdrop(),
++                _LockPicture(
++                  unlockProgress: widget.unlockProgress,
++                  child: _LockBackdrop(moves: !desktop),
++                ),
+                 if (!desktop)
+                   CustomPaint(
+                     painter: _AmbientVeilPainter(
+--- a/plugins/denial_desktop/lib/src/widgets/lock/lock_screen_pane.dart
++++ b/plugins/denial_desktop/lib/src/widgets/lock/lock_screen_pane.dart
+@@ -160,9 +160,40 @@ class _LockScreenPaneState extends ConsumerState<_LockScreenPane>
+       ? kAlwaysCompleteAnimation
+       : ReverseAnimation(ambient);
+ 
++  /// Whether the clock is small for what stands under it; it comes up at the
++  /// size it needs and changes smoothly from then on.
++  bool? _crowded;
++  AnimationController? _squeeze;
++
++  void _makeRoom(bool crowded) {
++    if (_crowded == crowded) return;
++    _crowded = crowded;
++    final running = _squeeze;
++    if (running == null) {
++      LockLook.squeeze = crowded ? 1 : 0;
++      final squeeze = _squeeze = MotionController(
++        vsync: this,
++        duration: Motion.scaled(const Duration(milliseconds: 480)),
++        value: LockLook.squeeze,
++      );
++      squeeze.addListener(
++        () => setState(
++          () => LockLook.squeeze = Curves.easeInOutCubic.transform(
++            squeeze.value,
++          ),
++        ),
++      );
++    } else if (crowded) {
++      running.forward();
++    } else {
++      running.reverse();
++    }
++  }
++
+   @override
+   void initState() {
+     super.initState();
++    LockLook.load();
+     _motion = createTicker(_syncMotion);
+     widget.ambient.addStatusListener(_ambientStatusChanged);
+   }
+@@ -192,6 +223,7 @@ class _LockScreenPaneState extends ConsumerState<_LockScreenPane>
+     _responseFocus.dispose();
+     widget.ambient.removeStatusListener(_ambientStatusChanged);
+     _motion.dispose();
++    _squeeze?.dispose();
+     _face.dispose();
+     _credentialReveal.dispose();
+     super.dispose();
+@@ -361,6 +393,25 @@ class _LockScreenPaneState extends ConsumerState<_LockScreenPane>
+       }
+     }
+ 
++    if (!widget.desktop) {
++      final crowded =
++          LockLook.now.shrink &&
++          widget.authenticationEnabled &&
++          (ref.watch(
++                desktopNotificationsProvider.select(
++                  (state) =>
++                      state.lockPreview != NotificationPreviewMode.hidden &&
++                      state.groups.isNotEmpty,
++                ),
++              ) ||
++              ref.watch(
++                mediaPlaybackProvider.select(
++                  (playback) => playback.value?.available ?? false,
++                ),
++              ));
++      _makeRoom(crowded);
++    }
++
+     return LayoutBuilder(
+       builder: (context, constraints) {
+         final size = constraints.biggest;
+@@ -376,6 +427,7 @@ class _LockScreenPaneState extends ConsumerState<_LockScreenPane>
+         // The face can be caught again while it is still sliding home.
+         final allowsSwipe =
+             widget.authenticationEnabled && !widget.desktop && !credentialShown;
++        final studio = !face.tablet && ref.watch(lockStudioProvider) != null;
+         final devicePixelRatio = MediaQuery.devicePixelRatioOf(context);
+         // The time, the date and the subject leave with the rest when the
+         // always-on picture keeps only the fingerprint mark.
+@@ -393,16 +445,30 @@ class _LockScreenPaneState extends ConsumerState<_LockScreenPane>
+               : null,
+           // Beside a docked pad only the face's background blanks: two
+           // quick digits are not a double tap.
+-          onDoubleTapDown: docked
++          onDoubleTapDown: docked || allowsSwipe
+               ? (details) => _doubleTapAt = details.localPosition
+               : null,
+           onDoubleTap: allowsSwipe
+-              ? _blankDisplays
++              ? () {
++                  // Under the fingerprint mark it opens the editor.
++                  if (studio && _doubleTapAt.dy > size.height - 88) {
++                    _openAfterUnlock(lockStudioOpenKey);
++                  } else {
++                    _blankDisplays();
++                  }
++                }
+               : docked
+               ? () {
+                   if (!face.pad!.contains(_doubleTapAt)) _blankDisplays();
+                 }
+               : null,
++          onLongPressStart: allowsSwipe && studio
++              ? (details) {
++                  if (!face.clock.contains(details.localPosition)) return;
++                  ref.read(hapticsServiceProvider).heavyClick();
++                  _openAfterUnlock(lockStudioOpenKey);
++                }
++              : null,
+           onPanStart: allowsSwipe ? (_) => _beginGesture() : null,
+           onPanUpdate: allowsSwipe
+               ? (details) => _updateGesture(details.delta, size.height)
+@@ -426,6 +492,7 @@ class _LockScreenPaneState extends ConsumerState<_LockScreenPane>
+                     _AmbientHidden(
+                       opacity: clockAmbient,
+                       child: _LiveLockClockBlock(
++                        motion: _face,
+                         desktop: widget.desktop,
+                         tablet: !widget.desktop && face.tablet,
+                         style: lockSettings.clockStyle,
+@@ -447,6 +514,15 @@ class _LockScreenPaneState extends ConsumerState<_LockScreenPane>
+                   ],
+                 ),
+               ),
++              if (!widget.desktop && widget.authenticationEnabled)
++                _AmbientHidden(
++                  opacity: _ambientHidden,
++                  child: LockVisualizer(
++                    face: _face,
++                    ambient: widget.ambient,
++                    front: false,
++                  ),
++                ),
+               // The subject stays put while the clock slides behind it.
+               if (!widget.desktop &&
+                   (widget.authenticationEnabled || widget.ambientOnly))
+@@ -455,7 +531,7 @@ class _LockScreenPaneState extends ConsumerState<_LockScreenPane>
+                   child: Stack(
+                     fit: StackFit.expand,
+                     children: [
+-                      const _LockDepthForeground(),
++                      _LockDepth(unlockProgress: widget.unlockProgress),
+                       if (widget.subjectFalloff)
+                         CustomPaint(
+                           painter: _AmbientFalloffPainter(
+@@ -466,6 +542,15 @@ class _LockScreenPaneState extends ConsumerState<_LockScreenPane>
+                     ],
+                   ),
+                 ),
++              if (!widget.desktop && widget.authenticationEnabled)
++                _AmbientHidden(
++                  opacity: _ambientHidden,
++                  child: LockVisualizer(
++                    face: _face,
++                    ambient: widget.ambient,
++                    front: true,
++                  ),
++                ),
+               // The status icons stay put like a status bar while the face
+               // slides.
+               if (lockSettings.showSystemStatus)
+@@ -534,12 +619,21 @@ class _LockScreenPaneState extends ConsumerState<_LockScreenPane>
+                         fade: _ambientHidden,
+                         onOpen: _openAfterUnlock,
+                       ),
+-                      // The docked pad shows its own lock.
+-                      if (!docked)
++                      // The docked pad shows its own lock, and a big clock
++                      // near the top has its date where this one would be.
++                      if (!docked && !LockLook.now.onLockGlyph)
+                         _AmbientHidden(
+                           opacity: _ambientHidden,
+                           child: _LockGlyph(area: face.area),
+                         ),
++                      if (!docked && !simPending && _LockCameraButton.installed)
++                        _AmbientHidden(
++                          opacity: _ambientHidden,
++                          child: _LockCameraButton(
++                            area: face.area,
++                            onTap: () => _openAfterUnlock(cameraOpenKey),
++                          ),
++                        ),
+                     ],
+                     if (widget.authenticationEnabled)
+                       _AmbientHidden(
+@@ -807,6 +901,7 @@ class _LockScreenPaneState extends ConsumerState<_LockScreenPane>
+ 
+ class _LiveLockClockBlock extends ConsumerWidget {
+   const _LiveLockClockBlock({
++    this.motion,
+     required this.desktop,
+     this.tablet = false,
+     required this.style,
+@@ -824,6 +919,7 @@ class _LiveLockClockBlock extends ConsumerWidget {
+ 
+   static final DateTime _unusedTime = DateTime(2000);
+ 
++  final ValueListenable<Offset>? motion;
+   final bool desktop;
+   final bool tablet;
+   final LockClockStyle style;
+@@ -869,6 +965,7 @@ class _LiveLockClockBlock extends ConsumerWidget {
+           )
+         : HomeWeatherInfo.unavailable;
+     return _LockClockBlock(
++      motion: motion,
+       clock: HomeClockInfo(
+         now: now,
+         locale: locale,
+new file mode 100644

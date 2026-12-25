@@ -1,0 +1,1095 @@
+--- /dev/null
++++ b/plugins/denial_desktop/lib/src/widgets/visualizer.dart
+@@ -0,0 +1,1026 @@
++import 'dart:async';
++import 'dart:convert';
++import 'dart:io';
++import 'dart:math' as math;
++import 'dart:typed_data';
++import 'dart:ui' as ui;
++
++import 'package:flutter/foundation.dart';
++import 'package:flutter/scheduler.dart';
++import 'package:flutter/widgets.dart';
++import 'package:flutter_riverpod/flutter_riverpod.dart';
++
++import 'package:denial_flutter_sdk/models.dart';
++import 'package:denial_flutter_sdk/shell_theme.dart';
++import 'package:denial_flutter_sdk/system_services.dart'
++    show mediaPlaybackProvider;
++
++import 'look.dart' show ShellLook;
++import 'notification_media.dart' show MediaCoverBuilder;
++
++/// The lock screen's music visualizer as the Theme Studio app sets it, from
++/// `$XDG_CONFIG_HOME/denial/visualizer.json`. The app's preview repeats the
++/// painter's styles; keep the two in step.
++@immutable
++class VisualizerConfig {
++  const VisualizerConfig({
++    this.enabled = true,
++    this.style = 'bars',
++    this.color = 'white',
++    this.color2 = 'accent',
++    this.gradient = false,
++    this.opacity = 0.85,
++    this.sensitivity = 1,
++    this.smooth = 0.5,
++    this.spread = 0.5,
++    this.count = 56,
++    this.thickness = 0.55,
++    this.round = true,
++    this.order = 'low',
++    this.grow = 'up',
++    this.height = 0.16,
++    this.bottom = 0,
++    this.width = 1,
++    this.glow = 0.2,
++    this.peaks = true,
++    this.depth = true,
++    this.cover = true,
++    this.size = 0.42,
++    this.x = 0.5,
++    this.y = 0.6,
++    this.spin = 0,
++    this.pulse = 0.4,
++  });
++
++  factory VisualizerConfig.fromJson(Map<Object?, Object?> json) {
++    const d = VisualizerConfig();
++    double n(String key, double min, double max, double fallback) =>
++        switch (json[key]) {
++          final num v when v.isFinite => v.toDouble().clamp(min, max),
++          _ => fallback,
++        };
++    String t(String key, String fallback) =>
++        json[key] is String ? json[key]! as String : fallback;
++    bool b(String key, bool fallback) =>
++        json[key] is bool ? json[key]! as bool : fallback;
++    return VisualizerConfig(
++      enabled: b('enabled', d.enabled),
++      style: t('style', d.style),
++      color: t('color', d.color),
++      color2: t('color2', d.color2),
++      gradient: b('gradient', d.gradient),
++      opacity: n('opacity', 0.05, 1, d.opacity),
++      sensitivity: n('sensitivity', 0.2, 3, d.sensitivity),
++      smooth: n('smooth', 0, 1, d.smooth),
++      spread: n('spread', 0, 1, d.spread),
++      count: n('count', 8, 128, d.count.toDouble()).round(),
++      thickness: n('thickness', 0.1, 1, d.thickness),
++      round: b('round', d.round),
++      order: t('order', d.order),
++      grow: t('grow', d.grow),
++      height: n('height', 0.03, 0.7, d.height),
++      bottom: n('bottom', 0, 0.9, d.bottom),
++      width: n('width', 0.2, 1, d.width),
++      glow: n('glow', 0, 1, d.glow),
++      peaks: b('peaks', d.peaks),
++      depth: b('depth', d.depth),
++      cover: b('cover', d.cover),
++      size: n('size', 0.15, 1, d.size),
++      x: n('x', 0, 1, d.x),
++      y: n('y', 0, 1, d.y),
++      spin: n('spin', -90, 90, d.spin),
++      pulse: n('pulse', 0, 1, d.pulse),
++    );
++  }
++
++  final bool enabled;
++
++  /// `bars`, `mirror`, `wave`, `aurora`, `ring` or `dots`.
++  final String style;
++
++  /// As in [ShellLook], or `cover` for the album cover's colours. With
++  /// [gradient] the tips are in [color2]; the peaks always are.
++  final String color, color2;
++  final bool gradient;
++  final double opacity, sensitivity;
++
++  /// How slowly it falls, and how far a peak lifts its neighbours, 0 to 1.
++  final double smooth, spread;
++  final int count;
++
++  /// How much of its place a bar or dot fills.
++  final double thickness;
++  final bool round;
++
++  /// Where the bass is: `low` at the left, `middle` or `edges`.
++  final String order;
++
++  /// `up`, `both` or `down`.
++  final String grow;
++
++  /// Shares of the screen: how tall, how far above the edge, how wide.
++  final double height, bottom, width;
++  final double glow;
++  final bool peaks;
++
++  /// The wallpaper's subject stands in front.
++  final bool depth;
++
++  /// The ring's: the album cover inside, its size and centre as shares of the
++  /// screen, degrees a second, and how much the beat moves it.
++  final bool cover;
++  final double size, x, y, spin, pulse;
++
++  static final now = ValueNotifier(const VisualizerConfig());
++  static StreamSubscription<FileSystemEvent>? _following;
++
++  static void follow() {
++    if (_following != null) return;
++    final env = Platform.environment;
++    final home = env['XDG_CONFIG_HOME'] ?? '${env['HOME']}/.config';
++    final file = File('$home/denial/visualizer.json');
++    void load() {
++      try {
++        final json = jsonDecode(file.readAsStringSync());
++        if (json is Map) now.value = VisualizerConfig.fromJson(json);
++      } on FileSystemException {
++        // Never set.
++      } on FormatException {
++        // Being written.
++      }
++    }
++
++    load();
++    try {
++      _following = file.parent.watch().listen((event) {
++        final to = event is FileSystemMoveEvent ? event.destination : null;
++        if (event.path == file.path || to == file.path) load();
++      });
++    } on FileSystemException catch (error) {
++      debugPrint('visualizer: cannot follow its settings: $error');
++    }
++  }
++}
++
++/// Sound samples in, bar heights from 0 to 1 out.
++class VisualizerSpectrum {
++  static const int rate = 48000, _n = 4096;
++  static final Float64List _window = Float64List.fromList([
++    for (var i = 0; i < _n; i++) 0.5 - 0.5 * math.cos(2 * math.pi * i / _n),
++  ]);
++  static final Float64List _cos = Float64List.fromList([
++    for (var i = 0; i < _n ~/ 2; i++) math.cos(2 * math.pi * i / _n),
++  ]);
++  static final Float64List _sin = Float64List.fromList([
++    for (var i = 0; i < _n ~/ 2; i++) math.sin(2 * math.pi * i / _n),
++  ]);
++
++  final _ring = Float64List(_n);
++  final _re = Float64List(_n), _im = Float64List(_n);
++  int _at = 0;
++
++  /// The loudest band lately, so quiet and loud music fill the same height.
++  double _loudest = _quiet;
++  static const double _quiet = 0.02;
++
++  Float64List values = Float64List(0), peaks = Float64List(0);
++  Float64List _hold = Float64List(0);
++
++  /// The bass, 0 to 1.
++  double beat = 0;
++
++  void add(Int16List samples) {
++    for (final sample in samples) {
++      _ring[_at] = sample / 32768;
++      _at = (_at + 1) % _n;
++    }
++  }
++
++  void hush() => _ring.fillRange(0, _n, 0);
++
++  void _transform() {
++    // Bit-reversed order, then the butterflies.
++    for (var i = 0, j = 0; i < _n; i++) {
++      _re[j] = _ring[(_at + i) % _n] * _window[i];
++      _im[j] = 0;
++      var bit = _n >> 1;
++      while (bit > 0 && j & bit != 0) {
++        j ^= bit;
++        bit >>= 1;
++      }
++      j |= bit;
++    }
++    for (var size = 2; size <= _n; size *= 2) {
++      final half = size ~/ 2, step = _n ~/ size;
++      for (var start = 0; start < _n; start += size) {
++        for (var k = 0; k < half; k++) {
++          final c = _cos[k * step], s = _sin[k * step];
++          final a = start + k, b = a + half;
++          final re = _re[b] * c + _im[b] * s, im = _im[b] * c - _re[b] * s;
++          _re[b] = _re[a] - re;
++          _im[b] = _im[a] - im;
++          _re[a] += re;
++          _im[a] += im;
++        }
++      }
++    }
++  }
++
++  double _size(int bin) =>
++      math.sqrt(_re[bin] * _re[bin] + _im[bin] * _im[bin]) * 4 / _n;
++
++  void advance(double seconds, VisualizerConfig config) {
++    final count = config.count;
++    if (values.length != count) {
++      values = Float64List(count);
++      peaks = Float64List(count);
++      _hold = Float64List(count);
++    }
++    _transform();
++    const lowest = 45.0, highest = 14000.0;
++    final next = Float64List(count);
++    var loudest = 0.0;
++    double edge(int i) =>
++        lowest * math.pow(highest / lowest, i / count) * _n / rate;
++    for (var i = 0; i < count; i++) {
++      final from = edge(i), to = edge(i + 1);
++      double size;
++      if (to - from < 1) {
++        final middle = (from + to) / 2, bin = middle.floor();
++        size = ui.lerpDouble(_size(bin), _size(bin + 1), middle - bin)!;
++      } else {
++        size = 0;
++        for (var bin = from.ceil(); bin <= to; bin++) {
++          size = math.max(size, _size(bin));
++        }
++      }
++      // Music gets weaker with the pitch.
++      next[i] = size * math.sqrt(1 + from / 6);
++      loudest = math.max(loudest, next[i]);
++    }
++    _loudest = math.max(
++      math.max(loudest, _quiet),
++      _loudest * math.exp(-seconds / 6),
++    );
++    final gain = config.sensitivity / _loudest;
++    for (var i = 0; i < count; i++) {
++      next[i] = math.min(1, math.pow(next[i] * gain, 0.85).toDouble());
++    }
++    if (config.spread > 0) {
++      final keep = 0.35 + 0.55 * config.spread;
++      for (var i = 1; i < count; i++) {
++        next[i] = math.max(next[i], next[i - 1] * keep);
++      }
++      for (var i = count - 2; i >= 0; i--) {
++        next[i] = math.max(next[i], next[i + 1] * keep);
++      }
++    }
++    final rise = 1 - math.exp(-seconds / (0.012 + 0.05 * config.smooth));
++    final fall = 1 - math.exp(-seconds / (0.05 + 0.3 * config.smooth));
++    for (var i = 0; i < count; i++) {
++      final way = next[i] - values[i];
++      values[i] += way * (way > 0 ? rise : fall);
++      if (values[i] >= peaks[i]) {
++        peaks[i] = values[i];
++        _hold[i] = 0.35;
++      } else if ((_hold[i] -= seconds) < 0) {
++        peaks[i] = math.max(values[i], peaks[i] - seconds * 0.55);
++      }
++    }
++    var bass = 0.0;
++    final low = math.max(1, count ~/ 8);
++    for (var i = 0; i < low; i++) {
++      bass += values[i] / low;
++    }
++    beat = bass;
++  }
++
++  /// The value for each place from left to right, or around the ring.
++  static List<double> arrange(List<double> from, String order) {
++    final n = from.length;
++    if (order == 'low') return from;
++    return List.generate(n, (i) {
++      final out = ((2 * i + 1 - n).abs() - (n.isEven ? 1 : 0)) / (n - 1);
++      final at = ((order == 'middle' ? out : 1 - out) * (n - 1)).round();
++      return from[at.clamp(0, n - 1)];
++    });
++  }
++}
++
++/// The two strongest colours of a small RGBA picture.
++(Color, Color) visualizerCoverColors(Uint8List rgba) {
++  const hues = 12;
++  final weight = Float64List(hues);
++  final sum = List.generate(hues, (_) => Float64List(3));
++  for (var i = 0; i + 3 < rgba.length; i += 4) {
++    final color = HSVColor.fromColor(
++      Color.fromARGB(255, rgba[i], rgba[i + 1], rgba[i + 2]),
++    );
++    final hue = (color.hue / 360 * hues).floor() % hues;
++    final w = color.saturation * color.value * color.value;
++    weight[hue] += w;
++    for (var c = 0; c < 3; c++) {
++      sum[hue][c] += w * rgba[i + c];
++    }
++  }
++  final best = List.generate(hues, (i) => i)
++    ..sort((a, b) => weight[b].compareTo(weight[a]));
++  // A grey cover.
++  if (weight[best[0]] < rgba.length / 4 * 0.01) {
++    return (const Color(0xFFFFFFFF), const Color(0xFFB8C0CC));
++  }
++  Color of(int hue) {
++    int c(int i) => (sum[hue][i] / weight[hue]).round().clamp(0, 255);
++    final color = HSVColor.fromColor(Color.fromARGB(255, c(0), c(1), c(2)));
++    return color.withValue(math.max(0.85, color.value)).toColor();
++  }
++
++  final first = of(best[0]);
++  return weight[best[1]] > weight[best[0]] * 0.08
++      ? (first, of(best[1]))
++      : (first, Color.lerp(first, const Color(0xFFFFFFFF), 0.55)!);
++}
++
++/// Moves with the music while a player plays, and is not there otherwise.
++class LockVisualizer extends ConsumerStatefulWidget {
++  const LockVisualizer({
++    super.key,
++    required this.face,
++    required this.ambient,
++    required this.front,
++  });
++
++  /// How far the lock face has been pulled away; the visualizer fades with it.
++  final ValueListenable<Offset> face;
++
++  /// 1 while the panel shows only the always-on picture, which never moves.
++  final Animation<double> ambient;
++
++  /// This one is drawn over the wallpaper's subject; the other one behind it.
++  final bool front;
++
++  @override
++  ConsumerState<LockVisualizer> createState() => _LockVisualizerState();
++}
++
++class _LockVisualizerState extends ConsumerState<LockVisualizer>
++    with SingleTickerProviderStateMixin {
++  late final Ticker _ticker = createTicker(_tick);
++  final _spectrum = VisualizerSpectrum();
++  final _frame = ValueNotifier<int>(0);
++
++  Process? _capture;
++  StreamSubscription<List<int>>? _sound;
++  Timer? _watch;
++  var _starting = false;
++  DateTime _retry = DateTime(0);
++  int? _odd;
++
++  Duration _last = Duration.zero;
++  DateTime _lastFrame = DateTime.now();
++  var _playing = false;
++  double _shown = 0, _turn = 0, _time = 0;
++
++  ImageProvider? _cover;
++  (Color, Color)? _coverColors;
++
++  @override
++  void initState() {
++    super.initState();
++    VisualizerConfig.follow();
++    VisualizerConfig.now.addListener(_changed);
++    widget.ambient.addStatusListener(_ambientChanged);
++  }
++
++  void _changed() => setState(_sync);
++  void _ambientChanged(AnimationStatus _) => _sync();
++
++  bool get _wanted {
++    final config = VisualizerConfig.now.value;
++    return config.enabled &&
++        config.depth != widget.front &&
++        !widget.ambient.isCompleted;
++  }
++
++  void _sync() {
++    if (_wanted && (_playing || _shown > 0)) {
++      if (!_ticker.isActive) {
++        _last = Duration.zero;
++        _ticker.start();
++      }
++    } else {
++      _ticker.stop();
++      _stopCapture();
++      if (!_wanted) _shown = 0;
++    }
++  }
++
++  void _tick(Duration elapsed) {
++    final seconds = (elapsed - _last).inMicroseconds / 1e6;
++    // Sixty times a second is plenty; the panel may ask for more.
++    if (seconds < 0.012) return;
++    _last = elapsed;
++    _lastFrame = DateTime.now();
++    final step = math.min(seconds, 0.1);
++    final config = VisualizerConfig.now.value;
++    if (_playing) {
++      unawaited(_startCapture());
++    } else {
++      _spectrum.hush();
++    }
++    _spectrum.advance(step, config);
++    final aim = _playing ? 1.0 : 0.0;
++    _shown = _shown < aim
++        ? math.min(aim, _shown + step / 0.5)
++        : math.max(aim, _shown - step / 0.7);
++    _time += step;
++    _turn += step * config.spin * math.pi / 180;
++    _frame.value++;
++    if (!_playing && _shown == 0) _sync();
++  }
++
++  Future<void> _startCapture() async {
++    if (_capture != null || _starting || DateTime.now().isBefore(_retry)) {
++      return;
++    }
++    _starting = true;
++    try {
++      final process = await Process.start('env', const [
++        // It ends when the shell is replaced under it.
++        '--default-signal=PIPE',
++        'pw-cat',
++        '--record',
++        '--raw',
++        '--format=s16',
++        '--rate=${VisualizerSpectrum.rate}',
++        '--channels=1',
++        '--latency=1024',
++        '-P',
++        '{ stream.capture.sink=true node.name=denial-visualizer node.passive=true }',
++        '-',
++      ]);
++      unawaited(process.stderr.drain<void>());
++      if (!mounted || !_ticker.isActive) {
++        process.kill(ProcessSignal.sigkill);
++        return;
++      }
++      _capture = process;
++      _odd = null;
++      _sound = process.stdout.listen(_heard, onError: (Object _) {});
++      unawaited(
++        process.exitCode.then((_) {
++          if (identical(_capture, process)) {
++            _capture = null;
++            _retry = DateTime.now().add(const Duration(seconds: 3));
++          }
++        }),
++      );
++      // With the screen off nothing ticks, and nobody needs the sound.
++      _watch ??= Timer.periodic(const Duration(seconds: 2), (_) {
++        if (DateTime.now().difference(_lastFrame).inMilliseconds > 1500) {
++          _stopCapture();
++        }
++      });
++    } on ProcessException catch (error) {
++      debugPrint('visualizer: no sound: $error');
++      _retry = DateTime.now().add(const Duration(minutes: 1));
++    } finally {
++      _starting = false;
++    }
++  }
++
++  void _heard(List<int> data) {
++    var bytes = data;
++    if (_odd case final int odd) bytes = [odd, ...data];
++    _odd = bytes.length.isOdd ? bytes.last : null;
++    // A copy: the pipe's own list may start at an odd address.
++    final samples = Uint8List(bytes.length & ~1)
++      ..setRange(0, bytes.length & ~1, bytes);
++    _spectrum.add(samples.buffer.asInt16List());
++  }
++
++  void _stopCapture() {
++    _watch?.cancel();
++    _watch = null;
++    unawaited(_sound?.cancel());
++    _sound = null;
++    // Denial's programs start with the polite signals blocked.
++    _capture?.kill(ProcessSignal.sigkill);
++    _capture = null;
++  }
++
++  void _follow(ImageProvider? cover) {
++    if (cover == _cover) return;
++    _cover = cover;
++    if (cover == null) {
++      _coverColors = null;
++      return;
++    }
++    final stream = ResizeImage(
++      cover,
++      width: 24,
++      height: 24,
++    ).resolve(ImageConfiguration.empty);
++    late final ImageStreamListener listener;
++    listener = ImageStreamListener((info, _) async {
++      stream.removeListener(listener);
++      final data = await info.image.toByteData();
++      info.dispose();
++      if (!mounted || data == null || cover != _cover) return;
++      setState(
++        () => _coverColors = visualizerCoverColors(data.buffer.asUint8List()),
++      );
++    }, onError: (_, _) => stream.removeListener(listener));
++    stream.addListener(listener);
++  }
++
++  @override
++  void dispose() {
++    VisualizerConfig.now.removeListener(_changed);
++    widget.ambient.removeStatusListener(_ambientChanged);
++    _stopCapture();
++    _ticker.dispose();
++    _frame.dispose();
++    super.dispose();
++  }
++
++  @override
++  Widget build(BuildContext context) {
++    final playback = ref.watch(mediaPlaybackProvider).value;
++    final playing = playback?.status == MprisPlaybackStatus.playing;
++    if (playing != _playing) {
++      _playing = playing;
++      WidgetsBinding.instance.addPostFrameCallback((_) {
++        if (mounted) _sync();
++      });
++    }
++    final config = VisualizerConfig.now.value;
++    if (!config.enabled || config.depth == widget.front) {
++      return const SizedBox.shrink();
++    }
++    final screen = MediaQuery.sizeOf(context);
++    final accent = ShellTheme.of(context).accent;
++    return IgnorePointer(
++      child: ExcludeSemantics(
++        child: MediaCoverBuilder(
++          url: playback?.artUrl ?? '',
++          size: screen.width * config.size * 0.62,
++          builder: (cover) {
++            _follow(cover);
++            const white = Color(0xFFFFFFFF);
++            Color ink(String name, bool second) => name == 'cover'
++                ? second
++                      ? _coverColors?.$2 ?? white
++                      : _coverColors?.$1 ?? white
++                : ShellLook.color(name, accent) ?? white;
++            final painter = VisualizerPainter(
++              config: config,
++              color: ink(config.color, false),
++              color2: ink(config.color2, true),
++              spectrum: _spectrum,
++              repaint: Listenable.merge([_frame, widget.face]),
++              state: () {
++                final away =
++                    widget.face.value.distance / math.max(1, screen.height);
++                return (
++                  alpha: _shown * (1 - away * 3).clamp(0.0, 1.0),
++                  time: _time,
++                  turn: _turn,
++                );
++              },
++            );
++            return RepaintBoundary(
++              child: Stack(
++                fit: StackFit.expand,
++                children: [
++                  CustomPaint(painter: painter),
++                  if (config.style == 'ring' && config.cover && cover != null)
++                    CustomSingleChildLayout(
++                      delegate: _CoverPlace(config),
++                      child: AnimatedBuilder(
++                        animation: painter.repaint,
++                        child: ClipOval(
++                          child: Image(
++                            image: cover,
++                            fit: BoxFit.cover,
++                            gaplessPlayback: true,
++                          ),
++                        ),
++                        builder: (context, child) => Opacity(
++                          opacity: painter.state().alpha,
++                          child: Transform.rotate(
++                            angle: _turn,
++                            child: Transform.scale(
++                              scale: 1 + 0.12 * config.pulse * _spectrum.beat,
++                              child: child,
++                            ),
++                          ),
++                        ),
++                      ),
++                    ),
++                ],
++              ),
++            );
++          },
++        ),
++      ),
++    );
++  }
++}
++
++/// The album cover fills the inside of the ring.
++class _CoverPlace extends SingleChildLayoutDelegate {
++  const _CoverPlace(this.config);
++
++  final VisualizerConfig config;
++
++  @override
++  BoxConstraints getConstraintsForChild(BoxConstraints constraints) =>
++      BoxConstraints.tight(
++        Size.square(
++          constraints.maxWidth * config.size * VisualizerPainter.inside * 0.94,
++        ),
++      );
++
++  @override
++  Offset getPositionForChild(Size size, Size child) =>
++      Offset(size.width * config.x, size.height * config.y) -
++      child.center(Offset.zero);
++
++  @override
++  bool shouldRelayout(_CoverPlace old) => old.config != config;
++}
++
++class VisualizerPainter extends CustomPainter {
++  VisualizerPainter({
++    required this.config,
++    required this.color,
++    required this.color2,
++    required this.spectrum,
++    required this.repaint,
++    required this.state,
++  }) : super(repaint: repaint);
++
++  /// The ring's circle, as a share of its whole width.
++  static const double inside = 0.5;
++
++  final VisualizerConfig config;
++  final Color color, color2;
++  final VisualizerSpectrum spectrum;
++  final Listenable repaint;
++  final ({double alpha, double time, double turn}) Function() state;
++
++  @override
++  bool shouldRepaint(VisualizerPainter old) =>
++      old.config != config || old.color != color || old.color2 != color2;
++
++  @override
++  void paint(Canvas canvas, Size size) {
++    final (:alpha, :time, :turn) = state();
++    final n = spectrum.values.length;
++    if (alpha <= 0 || n < 2) return;
++    final ink = alpha * config.opacity;
++    final width = size.width * config.width;
++    final floor = size.height * (1 - config.bottom);
++    final box = Rect.fromLTWH(
++      (size.width - width) / 2,
++      floor - size.height * config.height,
++      width,
++      size.height * config.height,
++    );
++    final order = config.style == 'mirror' ? 'middle' : config.order;
++    final values = VisualizerSpectrum.arrange(spectrum.values, order);
++    final peaks = VisualizerSpectrum.arrange(spectrum.peaks, order);
++    switch (config.style) {
++      case 'mirror' || 'wave':
++        _wave(canvas, box, values, peaks, ink);
++      case 'aurora':
++        _aurora(canvas, box, values, ink, time);
++      case 'ring':
++        _ring(canvas, size, values, ink, turn);
++      case 'dots':
++        _dots(canvas, box, values, peaks, ink);
++      default:
++        _bars(canvas, box, values, peaks, ink);
++    }
++  }
++
++  Color _at(Color c, double alpha) =>
++      c.withValues(alpha: alpha.clamp(0.0, 1.0));
++
++  Paint _fill(Rect box, double alpha, {double foot = 1}) {
++    final paint = Paint();
++    if (!config.gradient && foot == 1) {
++      return paint..color = _at(color, alpha);
++    }
++    final tip = _at(config.gradient ? color2 : color, alpha);
++    final base = _at(color, alpha * foot);
++    final (from, to, colors) = switch (config.grow) {
++      'down' => (box.topCenter, box.bottomCenter, [base, tip]),
++      'both' => (box.topCenter, box.bottomCenter, [tip, base, tip]),
++      _ => (box.bottomCenter, box.topCenter, [base, tip]),
++    };
++    return paint
++      ..shader = ui.Gradient.linear(
++        from,
++        to,
++        colors,
++        colors.length == 3 ? const [0, 0.5, 1] : null,
++      );
++  }
++
++  /// Draws [path], with light around it.
++  void _lit(Canvas canvas, Path path, Paint paint, double alpha) {
++    if (config.glow > 0) {
++      canvas.drawPath(
++        path,
++        Paint()
++          ..color = _at(color, alpha * config.glow)
++          ..style = paint.style
++          ..strokeWidth = paint.strokeWidth
++          ..maskFilter = MaskFilter.blur(
++            BlurStyle.normal,
++            4 + 10 * config.glow,
++          ),
++      );
++    }
++    canvas.drawPath(path, paint);
++  }
++
++  /// From where to where something [tall] stands in [box].
++  (double, double) _span(Rect box, double tall) => switch (config.grow) {
++    'down' => (box.top, box.top + tall),
++    'both' => (box.center.dy - tall / 2, box.center.dy + tall / 2),
++    _ => (box.bottom - tall, box.bottom),
++  };
++
++  void _bars(
++    Canvas canvas,
++    Rect box,
++    List<double> values,
++    List<double> peaks,
++    double alpha,
++  ) {
++    final place = box.width / values.length;
++    final wide = place * config.thickness;
++    final radius = Radius.circular(config.round ? wide / 2 : 0);
++    final path = Path(), caps = Path();
++    for (final (i, value) in values.indexed) {
++      final left = box.left + place * i + (place - wide) / 2;
++      final (top, bottom) = _span(
++        box,
++        math.max(config.round ? wide : 1.5, value * box.height),
++      );
++      path.addRRect(
++        RRect.fromLTRBR(left, top, left + wide, bottom, radius),
++      );
++      if (config.peaks && peaks[i] > 0.03) {
++        final (high, low) = _span(box, peaks[i] * box.height);
++        for (final y in [
++          if (config.grow != 'down') high - 5,
++          if (config.grow != 'up') low + 3,
++        ]) {
++          caps.addRRect(RRect.fromLTRBR(left, y, left + wide, y + 2, radius));
++        }
++      }
++    }
++    _lit(canvas, path, _fill(box, alpha), alpha);
++    canvas.drawPath(caps, Paint()..color = _at(color2, alpha * 0.9));
++  }
++
++  /// A smooth line through the values' tops, or [under] the box's middle.
++  Path _line(Rect box, List<double> values, {bool under = false}) {
++    final step = box.width / (values.length - 1);
++    Offset at(int i) {
++      final (top, bottom) = _span(box, values[i] * box.height);
++      return Offset(
++        box.left + step * i,
++        under || config.grow == 'down' ? bottom : top,
++      );
++    }
++
++    final path = Path()..moveTo(at(0).dx, at(0).dy);
++    for (var i = 1; i < values.length; i++) {
++      final a = at(i - 1), b = at(i), x = (a.dx + b.dx) / 2;
++      path.cubicTo(x, a.dy, x, b.dy, b.dx, b.dy);
++    }
++    return path;
++  }
++
++  void _wave(
++    Canvas canvas,
++    Rect box,
++    List<double> values,
++    List<double> peaks,
++    double alpha,
++  ) {
++    Paint stroke(Color c, double a, double width) => Paint()
++      ..style = PaintingStyle.stroke
++      ..strokeWidth = width
++      ..color = _at(c, a);
++    final line = _line(box, values);
++    final body = Path.from(line);
++    if (config.grow == 'both') {
++      final under = _line(box, values.reversed.toList(), under: true);
++      // The lower edge runs back from right to left.
++      body.extendWithPath(
++        under.transform(
++          (Matrix4.translationValues(2 * box.center.dx, 0, 0)
++                ..scaleByDouble(-1, 1, 1, 1))
++              .storage,
++        ),
++        Offset.zero,
++      );
++    } else {
++      final foot = config.grow == 'down' ? box.top : box.bottom;
++      body
++        ..lineTo(box.right, foot)
++        ..lineTo(box.left, foot);
++    }
++    body.close();
++    canvas.drawPath(body, _fill(box, alpha * 0.75, foot: 0.25));
++    _lit(canvas, line, stroke(color, alpha, 1 + 2 * config.thickness), alpha);
++    if (config.grow == 'both') {
++      canvas.drawPath(
++        _line(box, values, under: true),
++        stroke(color, alpha, 1 + 2 * config.thickness),
++      );
++    }
++    if (config.peaks) {
++      canvas.drawPath(_line(box, peaks), stroke(color2, alpha * 0.6, 1.2));
++    }
++  }
++
++  /// A hanging curtain of light over a few waving threads.
++  void _aurora(
++    Canvas canvas,
++    Rect box,
++    List<double> values,
++    double alpha,
++    double time,
++  ) {
++    final n = values.length;
++    final columns = math.max(48, n * 2);
++    final beat = spectrum.beat;
++    double value(double at) {
++      final x = at * (n - 1), i = math.min(n - 2, x.floor());
++      return ui.lerpDouble(values[i], values[i + 1], x - i)!;
++    }
++
++    double thread(double at, int k) {
++      final v = value(at);
++      return box.bottom -
++          box.height * 0.16 +
++          box.height *
++              0.13 *
++              (0.35 + beat) *
++              math.sin(at * 5 + time * (0.7 + 0.13 * k) + k * 0.9) +
++          box.height * 0.05 * v * math.sin(at * 46 + time * 3 + k * 2.1);
++    }
++
++    final positions = Float32List((columns + 1) * 4);
++    final colors = Int32List((columns + 1) * 2);
++    final foot = color, top = config.gradient ? color2 : color;
++    for (var i = 0; i <= columns; i++) {
++      final at = i / columns, x = box.left + box.width * at;
++      final v = value(at), y = thread(at, 0);
++      // Each ray has a brightness of its own that wanders.
++      final ray =
++          0.55 +
++          0.45 * math.sin(i * 2.4 + time * 0.9) * math.sin(i * 0.71 - time);
++      final reach = box.height * (0.22 + 0.62 * v * config.thickness + 0.1);
++      positions
++        ..[i * 4] = x
++        ..[i * 4 + 1] = y - reach
++        ..[i * 4 + 2] = x
++        ..[i * 4 + 3] = y;
++      colors
++        ..[i * 2] = _at(top, 0).toARGB32()
++        ..[i * 2 + 1] = _at(
++          foot,
++          alpha * (0.12 + 0.88 * v) * ray,
++        ).toARGB32();
++    }
++    canvas.drawVertices(
++      ui.Vertices.raw(ui.VertexMode.triangleStrip, positions, colors: colors),
++      BlendMode.dst,
++      Paint()..blendMode = BlendMode.plus,
++    );
++    for (var k = 0; k < 3; k++) {
++      final path = Path();
++      for (var i = 0; i <= columns; i++) {
++        final x = box.left + box.width * i / columns;
++        final y = thread(i / columns, k);
++        i == 0 ? path.moveTo(x, y) : path.lineTo(x, y);
++      }
++      for (final (width, light) in [
++        if (config.glow > 0) (6 + 22 * config.glow, 0.10),
++        (6.0, 0.16),
++        (1.6, k == 0 ? 0.95 : 0.45),
++      ]) {
++        canvas.drawPath(
++          path,
++          Paint()
++            ..style = PaintingStyle.stroke
++            ..strokeWidth = width
++            ..strokeJoin = StrokeJoin.round
++            ..blendMode = BlendMode.plus
++            ..color = _at(color, alpha * light),
++        );
++      }
++    }
++  }
++
++  void _ring(
++    Canvas canvas,
++    Size size,
++    List<double> values,
++    double alpha,
++    double turn,
++  ) {
++    final whole = size.width * config.size / 2;
++    final scale = 1 + 0.12 * config.pulse * spectrum.beat;
++    final radius = whole * inside * scale;
++    final place = 2 * math.pi / values.length;
++    final wide = radius * place * config.thickness;
++    final path = Path();
++    final corner = Radius.circular(config.round ? wide / 2 : 0);
++    for (final (i, value) in values.indexed) {
++      final angle = turn + place * i - math.pi / 2;
++      final bar = RRect.fromLTRBR(
++        radius + 4,
++        -wide / 2,
++        radius + 4 + math.max(wide, value * whole * (1 - inside)),
++        wide / 2,
++        corner,
++      );
++      path.addPath(
++        Path()..addRRect(bar),
++        Offset.zero,
++        matrix4: Matrix4.rotationZ(angle).storage,
++      );
++    }
++    canvas
++      ..save()
++      ..translate(size.width * config.x, size.height * config.y);
++    final paint = Paint();
++    if (config.gradient) {
++      paint.shader = ui.Gradient.radial(
++        Offset.zero,
++        whole,
++        [_at(color, alpha), _at(color2, alpha)],
++        [inside, 1],
++      );
++    } else {
++      paint.color = _at(color, alpha);
++    }
++    _lit(canvas, path, paint, alpha);
++    canvas
++      ..drawCircle(
++        Offset.zero,
++        radius,
++        Paint()
++          ..style = PaintingStyle.stroke
++          ..strokeWidth = 1.5
++          ..color = _at(color, alpha * 0.8),
++      )
++      ..restore();
++  }
++
++  void _dots(
++    Canvas canvas,
++    Rect box,
++    List<double> values,
++    List<double> peaks,
++    double alpha,
++  ) {
++    final place = box.width / values.length;
++    final rows = math.max(2, (box.height / place).floor());
++    final dot = place * config.thickness;
++    final radius = Radius.circular(config.round ? dot / 2 : 0);
++    final path = Path(), caps = Path();
++    void put(Path into, int column, int row) {
++      final x = box.left + place * column + (place - dot) / 2;
++      final y = switch (config.grow) {
++        'down' => box.top + place * row,
++        'both' =>
++          box.center.dy + place * ((row + 1) ~/ 2) * (row.isEven ? 1 : -1),
++        _ => box.bottom - place * (row + 1),
++      };
++      into.addRRect(
++        RRect.fromLTRBR(x, y, x + dot, y + dot, radius),
++      );
++    }
++
++    for (final (i, value) in values.indexed) {
++      final lit = math.max(1, (value * rows).round());
++      for (var row = 0; row < lit; row++) {
++        put(path, i, row);
++      }
++      final peak = (peaks[i] * rows).round();
++      if (config.peaks && peak > lit) put(caps, i, peak);
++    }
++    _lit(canvas, path, _fill(box, alpha), alpha);
++    canvas.drawPath(caps, Paint()..color = _at(color2, alpha));
++  }
++}
+--- /dev/null
++++ b/plugins/denial_desktop/test/visualizer_test.dart
+@@ -0,0 +1,62 @@
++import 'dart:math' as math;
++import 'dart:typed_data';
++
++import 'package:denial_desktop/src/widgets/visualizer.dart';
++import 'package:flutter_test/flutter_test.dart';
++
++Int16List tone(double hz, double loud) => Int16List.fromList([
++  for (var i = 0; i < 4096; i++)
++    (32767 * loud * math.sin(2 * math.pi * hz * i / 48000)).round(),
++]);
++
++void main() {
++  const config = VisualizerConfig(count: 32, spread: 0);
++  int highest(List<double> v) => v.indexOf(v.reduce(math.max));
++
++  test('a tone lifts its own bar, quiet or loud, and silence lowers all', () {
++    for (final loud in [0.05, 0.9]) {
++      var before = -1;
++      for (final hz in [60.0, 250.0, 1000.0, 4000.0, 11000.0]) {
++        final spectrum = VisualizerSpectrum()..add(tone(hz, loud));
++        for (var i = 0; i < 30; i++) {
++          spectrum.advance(1 / 60, config);
++        }
++        final at = highest(spectrum.values);
++        expect(at, greaterThan(before), reason: '$hz Hz');
++        expect((32 * math.log(hz / 45) / math.log(14000 / 45) - at - .5).abs(), lessThan(2), reason: '$hz Hz');
++        expect(spectrum.values[at], greaterThan(.9));
++        expect(spectrum.values.where((v) => v > .5).length, lessThan(9));
++        before = at;
++        spectrum.hush();
++        for (var i = 0; i < 200; i++) {
++          spectrum.advance(1 / 60, config);
++        }
++        expect(spectrum.values.every((v) => v < .004), isTrue);
++        expect(spectrum.peaks[at], lessThan(.01));
++      }
++    }
++  });
++
++  test('the bass stands where it is wanted', () {
++    for (final n in [31, 32]) {
++      final v = [for (var i = 0; i < n; i++) 1 - i / n];
++      expect(highest(VisualizerSpectrum.arrange(v, 'low')), 0);
++      final middle = VisualizerSpectrum.arrange(v, 'middle');
++      expect(highest(middle), (n - 1) ~/ 2);
++      expect(highest(VisualizerSpectrum.arrange(v, 'edges')), 0);
++      expect(middle, middle.reversed.toList());
++    }
++  });
++
++  test('settings stay in their limits', () {
++    final odd = VisualizerConfig.fromJson({'count': 9999, 'height': 'x', 'style': 7, 'glow': double.nan, 'enabled': false});
++    expect((odd.count, odd.height, odd.style, odd.glow, odd.enabled), (128, .16, 'bars', .2, false));
++  });
++
++  test('a cover gives its two strongest colours, a grey one white', () {
++    final pixels = Uint8List.fromList([for (var i = 0; i < 576; i++) ...i < 350 ? [20, 60, 220, 255] : [230, 140, 20, 255]]);
++    final (first, second) = visualizerCoverColors(pixels);
++    expect(first.b > first.r && second.r > second.b, isTrue);
++    expect(visualizerCoverColors(Uint8List.fromList([for (var i = 0; i < 576; i++) ...[90, 90, 90, 255]])).$1.toARGB32(), 0xFFFFFFFF);
++  });
++}
+new file mode 100644

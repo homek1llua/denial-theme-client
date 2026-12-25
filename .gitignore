@@ -1,0 +1,6 @@
+__pycache__/
+*.pyc
+.venv/
+.figure/
+.wdepth/
+files/live/theme_live_player

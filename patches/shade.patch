@@ -1,0 +1,503 @@
+--- a/plugins/denial_desktop/lib/src/state/notification_groups.dart
++++ b/plugins/denial_desktop/lib/src/state/notification_groups.dart
+@@ -39,6 +39,12 @@ class ExpandedNotificationGroups extends Notifier<Set<String>> {
+ /// No notification group key contains a NUL after `media`.
+ const mediaPlayerOpenKey = 'media\u0000player';
+ 
++/// The same for the lock screen's camera button.
++const cameraOpenKey = 'camera\u0000app';
++
++/// Asks for the lock screen's editor.
++const lockStudioOpenKey = 'lock\u0000studio';
++
+ final lockNotificationOpenProvider =
+     NotifierProvider<LockNotificationOpen, String?>(LockNotificationOpen.new);
+ 
+--- a/plugins/denial_desktop/lib/src/widgets/notification_banner.dart
++++ b/plugins/denial_desktop/lib/src/widgets/notification_banner.dart
+@@ -2,6 +2,16 @@ import 'package:denial_desktop/src/state/reference_shell_controller.dart';
+ import 'package:denial_desktop/src/state/reference_shell_metrics.dart';
+ 
+ import 'dart:async';
++import 'dart:convert' show jsonDecode;
++import 'dart:io'
++    show
++        File,
++        FileSystemEvent,
++        FileSystemException,
++        FileSystemMoveEvent,
++        Platform,
++        Process;
++import 'dart:math' as math;
+ 
+ import 'package:flutter/gestures.dart'
+     show
+@@ -11,6 +21,7 @@ import 'package:flutter/gestures.dart'
+         PointerUpEvent,
+         TapGestureRecognizer;
+ import 'package:material_ui/material_ui.dart' show Icons;
++import 'package:flutter/physics.dart';
+ import 'package:flutter/services.dart';
+ import 'package:flutter/widgets.dart';
+ import 'package:flutter_riverpod/flutter_riverpod.dart';
+@@ -23,7 +34,11 @@ import 'package:denial_flutter_sdk/models.dart';
+ import 'package:denial_flutter_sdk/settings.dart';
+ import 'package:denial_flutter_sdk/state.dart';
+ import 'package:denial_flutter_sdk/system_services.dart'
+-    show MprisPlaybackState, mediaPlayerServiceProvider;
++    show
++        MprisPlaybackState,
++        hapticsServiceProvider,
++        mediaPlaybackProvider,
++        mediaPlayerServiceProvider;
+ import 'package:denial_flutter_sdk/surfaces.dart' show ShellScaleViewport;
+ import 'package:denial_flutter_sdk/glass_configuration.dart';
+ import 'package:denial_flutter_sdk/motion.dart';
+@@ -44,6 +59,7 @@ import 'package:denial_flutter_sdk/rendering.dart'
+ import 'shade/shade_backdrop_scene.dart';
+ import '../state/phone_desk.dart';
+ 
++part 'island.dart';
+ part 'notification_card.dart';
+ part 'notification_reveal.dart';
+ part 'notification_card_controls.dart';
+--- a/plugins/denial_desktop/lib/src/widgets/notification_open.dart
++++ b/plugins/denial_desktop/lib/src/widgets/notification_open.dart
+@@ -11,6 +11,7 @@ import 'package:denial_flutter_sdk/system_services.dart'
+ 
+ import '../state/notification_groups.dart';
+ import '../state/reference_shell_controller.dart';
++import 'lock/lock_screen_layer.dart' show LockScreenEditorLayer;
+ 
+ /// Opens what a notification belongs to. Its default action asks the app
+ /// itself; without one, the app its desktop entry names is focused or
+@@ -45,6 +46,14 @@ void openLockNotification(WidgetRef ref) {
+     openMediaPlayer(ref);
+     return;
+   }
++  if (key == cameraOpenKey) {
++    openApplication(ref, 'org.a52s.Camera', transition: true);
++    return;
++  }
++  if (key == lockStudioOpenKey) {
++    LockScreenEditorLayer.wanted.value++;
++    return;
++  }
+   final group = ref
+       .read(desktopNotificationsProvider)
+       .groups
+--- /dev/null
++++ b/plugins/denial_desktop/lib/src/widgets/shade/custom_battery.dart
+@@ -0,0 +1,302 @@
++import 'dart:math' as math;
++
++import 'package:denial_flutter_sdk/tokens.dart';
++import 'package:flutter/widgets.dart';
++
++/// The status row's battery in another shape, [height] tall like its
++/// neighbours.
++class CustomBattery extends StatelessWidget {
++  const CustomBattery({
++    super.key,
++    required this.style,
++    required this.level,
++    required this.charging,
++    required this.fill,
++    required this.foreground,
++    required this.height,
++  });
++
++  final String style;
++
++  /// Percent.
++  final int level;
++  final bool charging;
++  final Color fill, foreground;
++  final double height;
++
++  /// Styles with colours of their own for charging and power saving.
++  static bool coloured(String style) =>
++      const {'outlined', 'filled'}.contains(style);
++  static const Color charge = Color(0xFF38C861), saving = Color(0xFFF7D30C);
++
++  /// Styles that say the percentage themselves.
++  static bool tells(String style) =>
++      const {'pill', 'circle', 'text'}.contains(style);
++
++  @override
++  Widget build(BuildContext context) => CustomPaint(
++    size: Size(
++      height *
++          switch (style) {
++            'pill' => 2.05,
++            'circle' => 1.5,
++            'text' => 2.3,
++            'dots' => 2.2,
++            'blocks' => 1.9,
++            'bar' => 0.6,
++            'line' => 2.4,
++            'heart' => 1.15,
++            'outlined' || 'filled' => 2.14,
++            _ => 1.1,
++          },
++      height,
++    ),
++    painter: _CustomBatteryPainter(this),
++  );
++}
++
++class _CustomBatteryPainter extends CustomPainter {
++  _CustomBatteryPainter(this.battery);
++
++  final CustomBattery battery;
++
++  @override
++  void paint(Canvas canvas, Size size) {
++    final level = battery.level.clamp(0, 100) / 100;
++    final h = size.height, w = size.width;
++    final full = Paint()..color = battery.fill;
++    final rest = Paint()..color = battery.foreground.withValues(alpha: 0.28);
++    void number(Offset at, double font, Color color, {String mark = ''}) {
++      final text = TextPainter(
++        text: TextSpan(
++          text: '${battery.level}$mark',
++          style: ShellText.base.copyWith(
++            color: color,
++            fontSize: font,
++            height: 1,
++            fontWeight: FontWeight.w800,
++            letterSpacing: 0,
++            fontFeatures: const [FontFeature.tabularFigures()],
++          ),
++        ),
++        textDirection: TextDirection.ltr,
++      )..layout();
++      text
++        ..paint(canvas, at - Offset(text.width / 2, text.height / 2))
++        ..dispose();
++    }
++
++    /// [shape] filled from the bottom up to the charge.
++    void rising(Path shape, Rect box) => canvas
++      ..drawPath(shape, rest)
++      ..save()
++      ..clipRect(
++        Rect.fromLTRB(
++          box.left,
++          box.bottom - box.height * level,
++          box.right,
++          box.bottom,
++        ),
++      )
++      ..drawPath(shape, full)
++      ..restore();
++
++    switch (battery.style) {
++      case 'pill':
++        final box = RRect.fromRectAndRadius(
++          Offset.zero & size,
++          Radius.circular(h * 0.36),
++        );
++        canvas
++          ..drawRRect(box, rest)
++          ..save()
++          ..clipRRect(box)
++          ..drawRect(Rect.fromLTWH(0, 0, w * level, h), full)
++          ..restore();
++        number(
++          size.center(Offset.zero),
++          h * 0.8,
++          battery.fill.computeLuminance() > 0.4 || level < 0.4
++              ? (level < 0.4 ? battery.foreground : const Color(0xFF000000))
++              : const Color(0xFFFFFFFF),
++        );
++      case 'circle':
++        final box = Rect.fromCenter(
++          center: size.center(Offset.zero),
++          width: h * 1.42,
++          height: h * 1.42,
++        );
++        final stroke = Paint()
++          ..style = PaintingStyle.stroke
++          ..strokeCap = StrokeCap.round
++          ..strokeWidth = h * 0.15;
++        canvas
++          ..drawArc(
++            box,
++            0,
++            2 * math.pi,
++            false,
++            stroke..color = rest.color,
++          )
++          ..drawArc(
++            box,
++            -math.pi / 2,
++            2 * math.pi * level,
++            false,
++            stroke..color = battery.fill,
++          );
++        number(
++          box.center,
++          battery.level > 99 ? h * 0.5 : h * 0.64,
++          battery.foreground,
++        );
++      case 'text':
++        number(
++          size.center(Offset.zero),
++          h * 1.02,
++          battery.fill,
++          mark: battery.charging ? '+' : '%',
++        );
++      case 'dots':
++        for (var i = 0; i < 5; i++) {
++          final part = (level * 5 - i).clamp(0.0, 1.0);
++          final at = Offset(h * 0.18 + i * (w - h * 0.36) / 4, h / 2);
++          canvas
++            ..drawCircle(at, h * 0.16, rest)
++            ..drawCircle(at, h * 0.19 * part, full);
++        }
++      case 'blocks':
++        const count = 4;
++        final gap = h * 0.13, wide = (w - gap * (count - 1)) / count;
++        for (var i = 0; i < count; i++) {
++          final part = (level * count - i).clamp(0.0, 1.0);
++          final box = Rect.fromLTWH(i * (wide + gap), h * 0.08, wide, h * 0.84);
++          final corner = Radius.circular(h * 0.14);
++          canvas.drawRRect(RRect.fromRectAndRadius(box, corner), rest);
++          if (part > 0) {
++            canvas
++              ..save()
++              ..clipRect(
++                Rect.fromLTWH(box.left, 0, wide * part, h),
++              )
++              ..drawRRect(RRect.fromRectAndRadius(box, corner), full)
++              ..restore();
++          }
++        }
++      case 'bar':
++        final box = Offset.zero & size;
++        rising(
++          Path()
++            ..addRRect(RRect.fromRectAndRadius(box, Radius.circular(w * 0.35))),
++          box,
++        );
++      case 'line':
++        final box = Rect.fromLTWH(0, h * 0.36, w, h * 0.28);
++        final corner = Radius.circular(h * 0.14);
++        canvas
++          ..drawRRect(RRect.fromRectAndRadius(box, corner), rest)
++          ..drawRRect(
++            RRect.fromRectAndRadius(
++              Rect.fromLTWH(0, box.top, math.max(h * 0.28, w * level), box.height),
++              corner,
++            ),
++            full,
++          );
++      case 'heart':
++        final box = Offset.zero & size;
++        rising(
++          Path()
++            ..moveTo(w / 2, h * 0.97)
++            ..cubicTo(-w * 0.32, h * 0.42, w * 0.12, -h * 0.22, w / 2, h * 0.24)
++            ..cubicTo(w * 0.88, -h * 0.22, w * 1.32, h * 0.42, w / 2, h * 0.97)
++            ..close(),
++          box,
++        );
++      case 'outlined' || 'filled':
++        // Drawn on a body 97.7 wide and 50 tall; the bolt cuts a gap around
++        // itself through everything beneath it.
++        final ink = battery.foreground;
++        Paint tint(double alpha) =>
++            Paint()..color = ink.withValues(alpha: ink.a * alpha);
++        const body = Rect.fromLTWH(0, 0, 97.7, 50);
++        final bolt = Path()
++          ..addPolygon(const [
++            Offset(55.72, 1.19),
++            Offset(48.46, 21.97),
++            Offset(63.69, 21.97),
++            Offset(41.98, 48.81),
++            Offset(49.24, 28.03),
++            Offset(34.01, 28.03),
++          ], true);
++        void boltIn(Paint paint, double width) => canvas
++          ..drawPath(bolt, paint)
++          ..drawPath(
++            bolt,
++            paint
++              ..style = PaintingStyle.stroke
++              ..strokeJoin = StrokeJoin.round
++              ..strokeWidth = width,
++          );
++        canvas
++          ..save()
++          ..scale(h / 50)
++          ..saveLayer(const Rect.fromLTRB(-2, -2, 110, 52), Paint());
++        if (battery.style == 'outlined') {
++          final width = 82 * level;
++          canvas
++            ..drawRRect(
++              RRect.fromRectAndRadius(
++                body.deflate(1.8),
++                const Radius.circular(15.2),
++              ),
++              tint(0.4)
++                ..style = PaintingStyle.stroke
++                ..strokeWidth = 3.6,
++            )
++            ..drawRRect(
++              RRect.fromRectAndRadius(
++                Rect.fromLTWH(7.65, 7.4, width, 35.2),
++                Radius.circular(math.min(12, width / 2)),
++              ),
++              full,
++            );
++        } else {
++          canvas
++            ..save()
++            ..clipRRect(
++              RRect.fromRectAndRadius(body, const Radius.circular(16.5)),
++            )
++            ..drawRect(body, tint(0.48))
++            ..drawRect(Rect.fromLTWH(0, 0, 97.7 * level, 50), full)
++            ..restore();
++        }
++        canvas.drawPath(
++          Path()
++            ..moveTo(101, 15.85)
++            ..arcToPoint(
++              const Offset(101, 34.15),
++              radius: const Radius.circular(9.97),
++            )
++            ..close(),
++          tint(0.5),
++        );
++        if (battery.charging) {
++          boltIn(Paint()..blendMode = BlendMode.dstOut, 12.04);
++          boltIn(tint(1), 3.54);
++        }
++        canvas
++          ..restore()
++          ..restore();
++      default:
++        // A drop of charge.
++        final box = Rect.fromCircle(
++          center: size.center(Offset.zero),
++          radius: h * 0.52,
++        );
++        rising(Path()..addOval(box), box);
++    }
++  }
++
++  @override
++  bool shouldRepaint(_CustomBatteryPainter old) => true;
++}
+--- a/plugins/denial_desktop/lib/src/widgets/shade/status_glyphs.dart
++++ b/plugins/denial_desktop/lib/src/widgets/shade/status_glyphs.dart
+@@ -3,6 +3,9 @@ import 'dart:math' as math;
+ import 'package:material_ui/material_ui.dart' show Icons;
+ import 'package:flutter/rendering.dart';
+ 
++import '../../state/quick_settings.dart';
++import '../look.dart';
++import 'custom_battery.dart';
+ import 'shade_live_scope.dart';
+ 
+ import 'package:flutter/widgets.dart';
+@@ -850,9 +853,70 @@ Widget _batteryGlyph(
+   BatteryStatus status,
+   StatusRowMetrics metrics,
+   Color foreground,
++) => ValueListenableBuilder(
++  valueListenable: ShellLook.now,
++  builder: (context, look, _) => look.battery == 'stock'
++      ? _stockBattery(
++          status,
++          metrics,
++          foreground,
++          _batteryColour(look, status, foreground, context),
++        )
++      : Consumer(
++          builder: (context, ref, _) {
++            final usual = _batteryColour(look, status, foreground, context);
++            return CustomBattery(
++              style: look.battery,
++              level: status.capacity ?? 0,
++              charging: status.charging,
++              fill: !CustomBattery.coloured(look.battery)
++                  ? usual
++                  : status.charging
++                  ? CustomBattery.charge
++                  : usual == foreground &&
++                        ref.watch(
++                          quickSettingsProvider.select(
++                            (state) => state.profile == PowerProfile.powerSave,
++                          ),
++                        )
++                  ? CustomBattery.saving
++                  : usual,
++              foreground: foreground,
++              height: metrics.iconHeight,
++            );
++          },
++        ),
++);
++
++/// Charging and low keep their warning colours whatever the look says.
++Color _batteryColour(
++  ShellLook look,
++  BatteryStatus status,
++  Color foreground,
++  BuildContext context,
++) {
++  final usual = _batteryFill(status, foreground);
++  if (usual != foreground) return usual;
++  if (look.batteryColor == 'level') {
++    return HSVColor.fromAHSV(
++      1,
++      1.2 * (status.capacity ?? 100),
++      0.62,
++      0.95,
++    ).toColor();
++  }
++  return ShellLook.color(look.batteryColor, ShellTheme.of(context).accent) ??
++      foreground;
++}
++
++Widget _stockBattery(
++  BatteryStatus status,
++  StatusRowMetrics metrics,
++  Color foreground,
++  Color fill,
+ ) => _BatteryGlyph(
+   level: ((status.capacity ?? 64) / 100.0).clamp(0.0, 1.0),
+-  fill: _batteryFill(status, foreground),
++  fill: fill,
+   badge: status.charging
+       ? _BatteryBadge.bolt
+       : status.held
+@@ -879,9 +943,12 @@ class BatteryMark extends StatelessWidget {
+   Widget build(BuildContext context) {
+     final metrics = StatusRowMetrics(scale);
+     final foreground = color ?? context.shellColors.textPrimary;
+-    return Row(
++    return ValueListenableBuilder(
++      valueListenable: ShellLook.now,
++      builder: (context, look, _) => Row(
+       mainAxisSize: MainAxisSize.min,
+       children: [
++        if (look.batteryPercent && !CustomBattery.tells(look.battery)) ...[
+         _StatusLabel(
+           text: status.capacity == null
+               ? context.l10n.batteryCapacityUnavailable
+@@ -890,8 +957,10 @@ class BatteryMark extends StatelessWidget {
+           color: _batteryLow(status) ? ShellTelemetryColors.danger : foreground,
+         ),
+         SizedBox(width: metrics.labelGap),
++        ],
+         _batteryGlyph(status, metrics, foreground),
+       ],
++    ),
+     );
+   }
+ }
+new file mode 100644

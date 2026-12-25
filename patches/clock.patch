@@ -1,0 +1,1284 @@
+--- a/plugins/denial_clock/ui/lib/clock_face.dart
++++ b/plugins/denial_clock/ui/lib/clock_face.dart
+@@ -219,6 +219,21 @@ class HomeClockWidget extends StatelessWidget {
+   }
+ }
+ 
++/// The battery line alone, for a clock with a face of its own.
++class HomeClockStatusLine extends StatelessWidget {
++  const HomeClockStatusLine({super.key, required this.power});
++
++  final HomePowerStatus power;
++
++  @override
++  Widget build(BuildContext context) => _HomeClockStatus(
++    power: power,
++    thermalReadings: const [],
++    scale: 1,
++    boundedWidth: true,
++  );
++}
++
+ class _HomeClockStatus extends StatelessWidget {
+   const _HomeClockStatus({
+     required this.power,
+--- /dev/null
++++ b/plugins/denial_desktop/lib/src/widgets/lock/big_clock.dart
+@@ -0,0 +1,1033 @@
++part of 'lock_screen_layer.dart';
++
++/// The big lock clock as the Theme Studio app sets it, from
++/// `$XDG_CONFIG_HOME/denial/lock-clock.json`. Off, the clock is the one chosen
++/// in Settings.
++///
++/// The app's preview repeats [box], [fontSizeIn] and the materials; keep the
++/// two in step.
++@immutable
++class LockLook {
++  const LockLook({
++    this.big = false,
++    this.material = 'glass',
++    this.depth = true,
++    this.height = 0.3,
++    this.weight = 1000,
++    this.top = 0.09,
++    this.width = 1,
++    this.x = 0.5,
++    this.stacked = false,
++    this.colon = true,
++    this.font = 'tall',
++    this.fontFile = '',
++    this.color = 'white',
++    this.color2 = '#7c9cff',
++    this.glow = 0,
++    this.blur = 0,
++    this.bright = 0,
++    this.tilt = 0.5,
++    this.tiltHome = true,
++    this.shrink = true,
++    this.date = true,
++    this.note = '',
++  });
++
++  final bool big;
++
++  /// `glass`, `frost`, `solid`, `gradient` or `outline`.
++  final String material;
++
++  /// The wallpaper's subject stands in front of the clock.
++  final bool depth;
++
++  /// How tall the digits are stretched, 0 to 1.
++  final double height;
++  final double weight;
++
++  /// Where the date and the digits begin, as a share of the screen.
++  final double top;
++
++  /// How much of the screen's width the digits fill, and where they stand in
++  /// what is left, 0 to 1.
++  final double width, x;
++
++  /// The hours stand over the minutes.
++  final bool stacked;
++  final bool colon;
++
++  /// One of [_fonts], or `own` for the one in [fontFile].
++  final String font, fontFile;
++
++  /// As in [ShellLook]; [color2] is where a gradient ends.
++  final String color, color2;
++
++  /// The light around the digits' contour, 0 to 1.
++  final double glow;
++
++  /// How much more the glass softens and lightens what it shows, 0 to 1.
++  final double blur, bright;
++
++  /// How far the layers move with the phone, 0 to 1, and whether the home
++  /// screen's wallpaper does too.
++  final double tilt;
++  final bool tiltHome;
++
++  /// The [tilt] of the home screen.
++  static final home = ValueNotifier<double>(0);
++
++  /// The clock makes room for notifications and the player.
++  final bool shrink;
++  final bool date;
++
++  /// The user's own words beside the date.
++  final String note;
++
++  static var _set = const LockLook();
++  static var _squeezed = const LockLook();
++
++  /// How far the clock has made room for what stands under it, 0 to 1.
++  static double squeeze = 0;
++  static LockLook get now => _set;
++
++  /// The digits' place now, on the way between their two sizes.
++  static Rect shownBox(Size screen, bool status) => squeeze <= 0
++      ? _set.box(screen, status)
++      : squeeze >= 1
++      ? _squeezed.box(screen, status)
++      : Rect.lerp(
++          _set.box(screen, status),
++          _squeezed.box(screen, status),
++          squeeze,
++        )!;
++  static Rect shownBlock(Size screen, bool status) => Rect.fromLTWH(
++    0,
++    screen.height * _set.top,
++    screen.width,
++    shownBox(screen, status).bottom,
++  );
++
++  /// The digits to draw, each at its own size; on the way one covers the
++  /// other before that leaves, so the clock never turns pale.
++  static List<_DigitFace> shownFaces(Size screen, bool status) => [
++    for (final (look, alpha) in [
++      (_set, 2 * (1 - squeeze)),
++      (_squeezed, 2 * squeeze),
++    ])
++      if (alpha > 0)
++        _DigitFace(look, look.box(screen, status).size, math.min(1, alpha)),
++  ];
++
++  static File get file {
++    final env = Platform.environment;
++    final config = env['XDG_CONFIG_HOME'] ?? '${env['HOME']}/.config';
++    return File('$config/denial/lock-clock.json');
++  }
++
++  /// What the user saved, or nothing when there is no readable file.
++  static Map<String, Object?> read() {
++    try {
++      final json = jsonDecode(file.readAsStringSync());
++      if (json is Map) return json.cast<String, Object?>();
++    } on FileSystemException {
++      // Never set.
++    } on FormatException {
++      // Being written.
++    }
++    return const {};
++  }
++
++  /// Reads the file again; an unreadable one keeps the last.
++  static void load() {
++    final json = read();
++    if (json.isNotEmpty || !file.existsSync()) show(json);
++  }
++
++  /// Draws [json] until the next [load], without saving it.
++  static void show(Map<String, Object?> json) {
++    final next = LockLook.from(json);
++    if (next.big && !next._file.existsSync()) return;
++    _set = next;
++    // The lock screen reads its look while it is built.
++    scheduleMicrotask(() => home.value = next.tiltHome ? next.tilt : 0);
++    _squeezed = LockLook.from(json, squeezed: true);
++    if (next.big) unawaited(next.fontReady);
++  }
++
++  /// Saves [json] whole or not at all; the last design stays beside it.
++  static void save(Map<String, Object?> json) {
++    file.parent.createSync(recursive: true);
++    if (file.existsSync()) file.copySync('${file.path}.last');
++    File('${file.path}.new')
++      ..writeAsStringSync(
++        const JsonEncoder.withIndent(' ').convert(json),
++        flush: true,
++      )
++      ..renameSync(file.path);
++  }
++
++  factory LockLook.from(Map<String, Object?> json, {bool squeezed = false}) {
++    double n(String key, double min, double max, double fallback) =>
++        switch (json[key]) {
++          final num v when v.isFinite => v.toDouble().clamp(min, max),
++          _ => fallback,
++        };
++    String t(String key, String fallback) =>
++        json[key] is String ? json[key]! as String : fallback;
++    const d = LockLook();
++    final height = n('height', 0, 1, d.height);
++    return LockLook(
++      big: json['big'] == true,
++      // Before there were more materials, `glass` said which of two.
++      material: t('material', json['glass'] == false ? 'solid' : 'glass'),
++      depth: json['depth'] != false,
++      height: squeezed ? height * 0.25 : height,
++      weight: n('weight', 1, 1000, d.weight),
++      top: n('top', 0.03, 0.6, d.top),
++      width: n('width', 0.25, 1, d.width),
++      x: n('x', 0, 1, d.x),
++      stacked: json['stacked'] == true && !squeezed,
++      colon: json['colon'] != false,
++      font: t('font', d.font),
++      fontFile: t('fontFile', ''),
++      color: t('color', d.color),
++      color2: t('color2', d.color2),
++      glow: n('glow', 0, 1, 0),
++      blur: n('blur', 0, 1, 0),
++      bright: n('bright', 0, 1, 0),
++      tilt: n('tilt', 0, 1, d.tilt),
++      tiltHome: json['tiltHome'] != false,
++      shrink: json['shrink'] != false,
++      date: json['date'] != false,
++      note: t('note', '').trim(),
++    );
++  }
++
++  /// [json] with the digits' top left corner at [to].
++  static Map<String, Object?> moved(
++    Map<String, Object?> json,
++    Size screen,
++    bool status,
++    Offset to,
++  ) {
++    final look = LockLook.from(json);
++    return {
++      ...json,
++      'top': ((to.dy - look.details(status)) / screen.height).clamp(0.03, 0.6),
++      'x': _place(screen, look.width, to.dx),
++    };
++  }
++
++  /// Where digits this wide stand when they begin at [left]; near the middle
++  /// they snap to it.
++  static double _place(Size screen, double width, double left) {
++    final rest = (screen.width - 2 * side) * (1 - width);
++    if (rest < 1) return 0.5;
++    final x = ((left - side) / rest).clamp(0.0, 1.0);
++    return (x - 0.5).abs() * rest < 8 ? 0.5 : x;
++  }
++
++  /// [json] with digits that fill [want]: a tall, narrow one gets the hours
++  /// over the minutes.
++  static Map<String, Object?> fitted(
++    Map<String, Object?> json,
++    Size screen,
++    bool status,
++    Rect want,
++  ) {
++    final free = screen.width - 2 * side;
++    final width = (want.width / free).clamp(0.25, 1.0);
++    final shape = want.height / (width * free);
++    // Not the same border both ways, or a still finger would flicker.
++    final stacked = shape > (json['stacked'] == true ? 1.2 : 1.4);
++    var low = 0.0, high = 1.0;
++    Map<String, Object?> at(double height) => {
++      ...json,
++      'width': width,
++      'x': _place(screen, width, want.left),
++      'stacked': stacked,
++      'height': height,
++    };
++    for (var i = 0; i < 12; i++) {
++      final middle = (low + high) / 2;
++      if (LockLook.from(at(middle)).box(screen, status).height < want.height) {
++        low = middle;
++      } else {
++        high = middle;
++      }
++    }
++    return at((low + high) / 2);
++  }
++
++  /// The fonts to choose from by name, those that are installed.
++  static Iterable<String> get fonts => _fonts.keys.where(
++    (name) => File(_fonts[name]!).existsSync(),
++  );
++
++  /// The family to draw this font with, after [fontReady].
++  String get family => _family;
++
++  static const _fonts = {
++    'tall': '/usr/local/share/fonts/OPPOBigClock.ttf',
++    'clean': '/usr/share/fonts/Adwaita/AdwaitaSans-Regular.ttf',
++    'serif': '/usr/share/fonts/gsfonts/NimbusRoman-Bold.otf',
++    'gothic': '/usr/share/fonts/gsfonts/URWGothic-Demi.otf',
++    'mono': '/usr/share/fonts/Adwaita/AdwaitaMono-Bold.ttf',
++    'script': '/usr/share/fonts/gsfonts/Z003-MediumItalic.otf',
++  };
++  static final _loaded = <String, Future<void>>{};
++
++  static final _hasTall = File(_fonts['tall']!).existsSync();
++
++  bool get _tall => font == 'tall' && _hasTall;
++
++  /// Not every device has every font; the shell's own always loads.
++  File get _file {
++    final file = File(font == 'own' ? fontFile : _fonts[font] ?? '');
++    return file.existsSync() ? file : File(_fonts['clean']!);
++  }
++
++  String get _family => 'LockClock ${_file.path}';
++
++  Future<void> get fontReady => _loaded[_file.path] ??= () async {
++    final loader = FontLoader(_family)
++      ..addFont(_file.readAsBytes().then(ByteData.sublistView));
++    await loader.load();
++  }();
++
++  static const double side = 24, dateLine = 28, statusLine = 32, gap = 12;
++
++  bool get _hasDate => date || note.isNotEmpty;
++  double details(bool status) =>
++      (_hasDate ? dateLine : 0) + (status ? statusLine : 0) + gap;
++
++  double get _axis => 1 + 999 * height;
++
++  /// The digits above and below the baseline for one unit of font size. The
++  /// tall font has a height of its own, measured in it; others are stretched.
++  double get _rise => _tall ? 0.671 : 0.74;
++  double get _fall => _tall ? 0.0725 + 0.00347 * _axis : 0.015;
++  double get _stretch => _tall ? 1 : 1 + 2.4 * height;
++  double get _line => (_rise + _fall) * _stretch;
++  static const double _between = 0.12;
++
++  int get _lines => stacked ? 2 : 1;
++  double get _tallness => _lines * _line + (_lines - 1) * _between;
++
++  List<String> _split(String text) => stacked && text.contains(':')
++      ? text.split(':')
++      : [colon ? text : text.replaceAll(':', '')];
++
++  TextPainter _paint(String text, double size, [Paint? ink]) => TextPainter(
++    text: TextSpan(
++      text: text,
++      style: TextStyle(
++        fontFamily: _family,
++        fontSize: size,
++        color: ink == null ? ShellMediaColors.lightForeground : null,
++        foreground: ink,
++        fontVariations: [
++          FontVariation.weight(weight),
++          if (_tall) FontVariation('HGHT', _axis),
++        ],
++      ),
++    ),
++    textDirection: TextDirection.ltr,
++  )..layout();
++
++  /// Every time gets the size at which zeros fill the box.
++  double fontSizeIn(Size box) {
++    final full = _paint(
++      stacked
++          ? '00'
++          : colon
++          ? '00:00'
++          : '0000',
++      100,
++    );
++    final size = math.min(100 * box.width / full.width, box.height / _tallness);
++    full.dispose();
++    return size;
++  }
++
++  /// The digits' place on the [screen], from the top of [block].
++  Rect box(Size screen, bool status) {
++    final free = screen.width - 2 * side;
++    final most = Size(free * width, screen.height * 0.62);
++    return Rect.fromLTWH(
++      side + (free - most.width) * x,
++      details(status),
++      most.width,
++      fontSizeIn(most) * _tallness,
++    );
++  }
++
++  /// The date lies where the lock glyph is drawn, a sixteenth down the screen.
++  bool get onLockGlyph => big && top < 0.08;
++
++  void paint(Canvas canvas, Size size, String text, [Paint? ink]) {
++    final fontSize = fontSizeIn(size);
++    for (final (index, line) in _split(text).indexed) {
++      final digits = _paint(line, fontSize, ink);
++      final baseline = digits.computeDistanceToActualBaseline(
++        TextBaseline.alphabetic,
++      );
++      canvas
++        ..save()
++        ..translate(
++          (size.width - digits.width) / 2,
++          index * (_line + _between) * fontSize,
++        )
++        ..scale(1, _stretch);
++      // The digits' top edge meets the box's.
++      digits
++        ..paint(canvas, Offset(0, _rise * fontSize - baseline))
++        ..dispose();
++      canvas.restore();
++    }
++  }
++}
++
++/// The date, the battery line or the digits of the big clock, in [block].
++class _BigLockClock extends StatelessWidget {
++  const _BigLockClock({
++    required this.clock,
++    required this.block,
++    required this.showStatus,
++    required this.caption,
++    required this.parts,
++    required this.motion,
++  });
++
++  final HomeClockInfo clock;
++  final Rect block;
++  final bool showStatus;
++  final String? caption;
++  final Set<HomeClockPart> parts;
++
++  /// How far the face has moved, for the wallpaper behind the glass.
++  final ValueListenable<Offset>? motion;
++
++  @override
++  Widget build(BuildContext context) {
++    final look = LockLook.now;
++    final screen = MediaQuery.sizeOf(context);
++    final box = LockLook.shownBox(screen, showStatus);
++    if (parts.contains(HomeClockPart.time)) {
++      final text = localizedTime(
++        context,
++        clock.now,
++      ).replaceAll(RegExp('[^0-9:]'), '');
++      return Positioned(
++        left: box.left,
++        top: block.top + box.top,
++        width: box.width,
++        height: box.height,
++        child: Semantics(
++          label: text,
++          child: _BigDigits(
++            key: const ValueKey('big-lock-digits'),
++            text: text,
++            look: look,
++            faces: LockLook.shownFaces(screen, showStatus),
++            motion: motion,
++            origin: Offset(box.left, block.top + box.top),
++          ),
++        ),
++      );
++    }
++    final date = parts.contains(HomeClockPart.date);
++    final line = [
++      ?caption,
++      if (look.date) localizedLongDate(context, clock.now),
++      if (look.note.isNotEmpty) look.note,
++    ].join(' · ');
++    return Positioned(
++      left: LockLook.side,
++      top: block.top + (date || !look._hasDate ? 0 : LockLook.dateLine),
++      width: block.width - 2 * LockLook.side,
++      height: date ? LockLook.dateLine : LockLook.statusLine,
++      child: RepaintBoundary(
++        child: date
++            ? Align(
++                // Over the digits, wherever they stand.
++                alignment: Alignment(
++                  look.width > 0.95 ? 0 : 2 * look.x - 1,
++                  0,
++                ),
++                child: Text(
++                  line,
++                  maxLines: 1,
++                  overflow: TextOverflow.ellipsis,
++                  style: const TextStyle(
++                    color: ShellMediaColors.lightForeground,
++                    fontSize: 18,
++                    height: 1,
++                    fontWeight: FontWeight.w600,
++                  ),
++                ),
++              )
++            : showStatus
++            ? HomeClockStatusLine(power: clock.power)
++            : null,
++      ),
++    );
++  }
++}
++
++/// One size of the clock: how it looks, how large it is drawn, and how
++/// strongly it shows.
++@immutable
++class _DigitFace {
++  const _DigitFace(this.look, this.size, this.alpha);
++
++  final LockLook look;
++  final Size size;
++  final double alpha;
++}
++
++class _BigDigits extends ConsumerStatefulWidget {
++  const _BigDigits({
++    super.key,
++    required this.text,
++    required this.look,
++    required this.faces,
++    required this.motion,
++    required this.origin,
++  });
++
++  final String text;
++  final LockLook look;
++  final List<_DigitFace> faces;
++  final ValueListenable<Offset>? motion;
++  final Offset origin;
++
++  @override
++  ConsumerState<_BigDigits> createState() => _BigDigitsState();
++}
++
++/// The images outlive a lock, so the next one shows glass at once.
++abstract final class _ClockGlass {
++  static ui.FragmentProgram? program;
++  static Object? sceneKey;
++  static ui.Image? scene;
++
++  /// The baked digits and their bevel, the newest last; an older size stands
++  /// in, stretched, until its own is there.
++  static final baked = <Object, (ui.Image, double)>{};
++  static final baking = <Object>{};
++
++  /// Not to be tried again in every frame.
++  static Object? failed;
++}
++
++class _BigDigitsState extends ConsumerState<_BigDigits> {
++  static bool _wanted(LockLook look, ShellThemeData theme) =>
++      (look.material == 'glass' || look.material == 'frost') &&
++      theme.transparencyMode == ShellTransparencyMode.glass;
++
++  static final Future<ui.FragmentProgram?> _load =
++      ui.FragmentProgram.fromAsset(
++        'packages/denial_desktop/shaders/clock_glass.frag',
++      ).then<ui.FragmentProgram?>((program) => program).catchError((
++        Object error,
++      ) {
++        debugPrint('big clock: no glass: $error');
++        return null;
++      });
++
++  @override
++  void initState() {
++    super.initState();
++    // The font and the shader arrive after the first lock only.
++    unawaited(
++      Future.wait<Object?>([widget.look.fontReady, _load]).then((loaded) {
++        _ClockGlass.program = loaded[1] as ui.FragmentProgram?;
++        if (mounted) setState(() {});
++      }, onError: (Object error) => debugPrint('big clock: $error')),
++    );
++  }
++
++  Future<void> _makeDigits(
++    Object key,
++    LockLook look,
++    Size size,
++    double ratio,
++  ) async {
++    // A finger on the clock asks for a new size in every frame.
++    if (_ClockGlass.baking.length > 1 || !_ClockGlass.baking.add(key)) return;
++    try {
++      final recorder = ui.PictureRecorder();
++      final canvas = Canvas(recorder)..scale(ratio);
++      look.paint(canvas, size, widget.text);
++      final width = (size.width * ratio).round();
++      final height = (size.height * ratio).round();
++      final picture = recorder.endRecording();
++      final plain = await picture.toImage(width, height);
++      picture.dispose();
++      final pixels = (await plain.toByteData())!.buffer.asUint8List();
++      plain.dispose();
++      final (shape, bevel) = await _bake(pixels, width, height, ratio);
++      final done = Completer<ui.Image>();
++      ui.decodeImageFromPixels(
++        shape,
++        width,
++        height,
++        ui.PixelFormat.rgba8888,
++        done.complete,
++      );
++      final image = await done.future;
++      final baked = _ClockGlass.baked;
++      baked[key] = (image, bevel);
++      final old = [
++        for (final key in baked.keys.take(math.max(0, baked.length - 3)).toList())
++          baked.remove(key)!.$1,
++      ];
++      WidgetsBinding.instance.addPostFrameCallback((_) {
++        for (final image in old) {
++          image.dispose();
++        }
++      });
++    } on Object catch (error) {
++      _ClockGlass.failed = key;
++      debugPrint('big clock: digits: $error');
++    } finally {
++      _ClockGlass.baking.remove(key);
++      if (mounted) setState(() {});
++    }
++  }
++
++  static Future<(Uint8List, double)> _bake(
++    Uint8List pixels,
++    int width,
++    int height,
++    double ratio,
++  ) => Isolate.run(() => bakeGlassDigits(pixels, width, height, ratio));
++
++  /// The lock wallpaper as [_LockBackdrop] shows it, a little frosted.
++  Future<void> _makeScene(
++    Object key,
++    WallpaperResource resource,
++    Alignment alignment,
++    double zoom,
++    Size screen,
++    double ratio,
++    double sigma,
++    double dim,
++    double bright,
++  ) async {
++    _ClockGlass.sceneKey = key;
++    final stream = wallpaperImageProvider(
++      resource,
++      targetPixelSize: screen * ratio,
++    ).resolve(ImageConfiguration.empty);
++    final done = Completer<ImageInfo>();
++    final listener = ImageStreamListener((info, _) {
++      if (done.isCompleted) return info.dispose();
++      done.complete(info);
++    }, onError: (error, _) {
++      if (!done.isCompleted) done.completeError(error);
++    });
++    stream.addListener(listener);
++    try {
++      final info = await done.future;
++      final source = info.image;
++      final cover =
++          math.max(
++            screen.width / source.width,
++            screen.height / source.height,
++          ) *
++          zoom;
++      final recorder = ui.PictureRecorder();
++      final canvas = Canvas(recorder)
++        ..drawColor(ShellMediaColors.darkness, BlendMode.src)
++        ..drawImageRect(
++          source,
++          Offset.zero &
++              Size(source.width.toDouble(), source.height.toDouble()),
++          Offset(
++                (screen.width - source.width * cover) * (alignment.x + 1) / 2,
++                (screen.height - source.height * cover) * (alignment.y + 1) / 2,
++              ) &
++              Size(source.width * cover, source.height * cover),
++          Paint()
++            ..filterQuality = FilterQuality.medium
++            ..imageFilter = ImageFilter.blur(
++              sigmaX: sigma,
++              sigmaY: sigma,
++              tileMode: TileMode.clamp,
++            ),
++        );
++      canvas.drawColor(
++        ShellMediaColors.darkness.withValues(alpha: dim),
++        BlendMode.srcOver,
++      );
++      if (bright > 0) {
++        canvas.drawColor(
++          ShellMediaColors.lightForeground.withValues(alpha: 0.45 * bright),
++          BlendMode.srcOver,
++        );
++      }
++      final picture = recorder.endRecording();
++      final image = await picture.toImage(
++        screen.width.round(),
++        screen.height.round(),
++      );
++      picture.dispose();
++      info.dispose();
++      if (_ClockGlass.sceneKey != key) return image.dispose();
++      final old = _ClockGlass.scene;
++      _ClockGlass.scene = image;
++      if (mounted) setState(() {});
++      WidgetsBinding.instance.addPostFrameCallback((_) => old?.dispose());
++    } on Object catch (error) {
++      debugPrint('big clock: wallpaper: $error');
++    } finally {
++      stream.removeListener(listener);
++    }
++  }
++
++  @override
++  Widget build(BuildContext context) {
++    final theme = ShellTheme.of(context);
++    final lock = ref.watch(
++      shellSettingsProvider.select((settings) => settings.lockScreen),
++    );
++    final (resource, alignment, zoom) = _lockWallpaper(context, ref, lock);
++    final screen = MediaQuery.sizeOf(context);
++    final ratio = MediaQuery.devicePixelRatioOf(context);
++    final glass = theme.glass;
++    // Over a video the glass bends its still picture, too soft to show a
++    // figure that has moved on.
++    final video = ref.watch(mobileWallpaperClientProvider) != null;
++    final wanted = _wanted(widget.look, theme);
++    Object keyOf(_DigitFace face) => (
++      widget.text,
++      face.size,
++      ratio,
++      face.look.weight,
++      face.look.height,
++      face.look._family,
++      face.look.stacked,
++      face.look.colon,
++    );
++    return RepaintBoundary(
++      child: LayoutBuilder(
++        builder: (context, constraints) {
++          final size = constraints.biggest;
++          if (wanted && _ClockGlass.program != null) {
++            for (final face in widget.faces) {
++              final key = keyOf(face);
++              final ready = _ClockGlass.baked.remove(key);
++              if (ready != null) {
++                // Used again, so it is the newest.
++                _ClockGlass.baked[key] = ready;
++              } else if (_ClockGlass.failed != key) {
++                unawaited(_makeDigits(key, face.look, face.size, ratio));
++              }
++            }
++            final sigma =
++                lock.blurRadius +
++                0.2 * glass.blurSigma +
++                (video
++                    ? 28
++                    : widget.look.material == 'frost'
++                    ? 16
++                    : 0) +
++                24 * widget.look.blur;
++            final sceneKey = (
++              resource.persistenceValue,
++              alignment,
++              zoom,
++              screen,
++              sigma,
++              lock.dimAmount,
++              widget.look.bright,
++            );
++            if (_ClockGlass.sceneKey != sceneKey) {
++              unawaited(
++                _makeScene(
++                  sceneKey,
++                  resource,
++                  alignment,
++                  zoom,
++                  screen,
++                  ratio,
++                  sigma,
++                  lock.dimAmount,
++                  widget.look.bright,
++                ),
++              );
++            }
++          }
++          return CustomPaint(
++            size: size,
++            painter: _BigDigitsPainter(
++              text: widget.text,
++              look: widget.look,
++              faces: widget.faces,
++              accent: theme.accent,
++              program: wanted ? _ClockGlass.program : null,
++              digits: [
++                for (final face in widget.faces)
++                  _ClockGlass.baked[keyOf(face)] ??
++                      _ClockGlass.baked.values.lastOrNull,
++              ],
++              scene: _ClockGlass.scene,
++              origin: widget.origin,
++              screen: screen,
++              glass: glass,
++              motion: widget.motion,
++            ),
++          );
++        },
++      ),
++    );
++  }
++}
++
++class _BigDigitsPainter extends CustomPainter {
++  _BigDigitsPainter({
++    required this.text,
++    required this.look,
++    required this.faces,
++    required this.accent,
++    required this.program,
++    required this.digits,
++    required this.scene,
++    required this.origin,
++    required this.screen,
++    required this.glass,
++    required this.motion,
++  }) : super(
++         repaint: look.tilt > 0 && program != null
++             ? Listenable.merge([motion, Tilt.now])
++             : motion,
++       );
++
++  final String text;
++  final LockLook look;
++  final List<_DigitFace> faces;
++  final Color accent;
++  final ui.FragmentProgram? program;
++
++  /// The baked digits of each of the [faces].
++  final List<(ui.Image, double)?> digits;
++  final ui.Image? scene;
++  final Offset origin;
++  final Size screen;
++  final ShellGlassConfiguration glass;
++  final ValueListenable<Offset>? motion;
++
++  @override
++  void paint(Canvas canvas, Size size) {
++    for (final (index, face) in faces.indexed) {
++      _paintFace(canvas, size, face, digits[index]);
++    }
++  }
++
++  /// The face's own digits, stretched to where the clock is now.
++  void _paintText(Canvas canvas, Size size, _DigitFace face, Paint ink) {
++    canvas
++      ..save()
++      ..scale(
++        size.width / face.size.width,
++        size.height / face.size.height,
++      );
++    face.look.paint(canvas, face.size, text, ink);
++    canvas.restore();
++  }
++
++  void _paintFace(
++    Canvas canvas,
++    Size size,
++    _DigitFace face,
++    (ui.Image, double)? baked,
++  ) {
++    final scene = this.scene;
++    const white = ShellMediaColors.lightForeground;
++    final color = ShellLook.color(look.color, accent) ?? white;
++    if (look.glow > 0) {
++      _paintText(
++        canvas,
++        size,
++        face,
++        Paint()
++          ..style = PaintingStyle.stroke
++          ..strokeWidth = 5
++          ..color = color.withValues(alpha: look.glow * face.alpha)
++          ..maskFilter = const MaskFilter.blur(BlurStyle.normal, 9),
++      );
++    }
++    if (program == null || baked == null || scene == null) {
++      final ink = Paint()..color = color.withValues(alpha: face.alpha);
++      if (look.material == 'outline') {
++        ink
++          ..style = PaintingStyle.stroke
++          ..strokeWidth = 2.5;
++      } else if (look.material == 'gradient') {
++        ink.shader = ui.Gradient.linear(
++          Offset.zero,
++          Offset(face.size.width * 0.3, face.size.height),
++          [color, ShellLook.color(look.color2, accent) ?? white],
++        );
++      }
++      return _paintText(canvas, size, face, ink);
++    }
++    final (digits, bevel) = baked;
++    // The wallpaper behind it is larger and moves with the phone.
++    final larger = TiltShift.scale(look.tilt);
++    final seen = screen * larger;
++    final at =
++        origin +
++        (motion?.value ?? Offset.zero) +
++        Offset(seen.width - screen.width, seen.height - screen.height) / 2 -
++        TiltShift.shift(screen, look.tilt, TiltShift.back);
++    // The light comes from this side, as on the system's other glass.
++    final angle =
++        glass.lightAngle * math.pi / 180 + Tilt.now.value.dx * look.tilt * 2;
++    final values = <double>[
++      size.width, size.height, at.dx, at.dy, seen.width, seen.height,
++      // At the system's defaults an edge reaches 30 px beside itself.
++      75 * glass.refraction * glass.thickness / 30,
++      0.4 + glass.dispersion,
++      1.2 * glass.saturation,
++      glass.brightness,
++      -math.cos(angle), -math.sin(angle),
++      glass.lightIntensity,
++      glass.oppositeLightStrength,
++      glass.edgeStrength,
++      bevel,
++    ];
++    final shader = program!.fragmentShader();
++    for (final (index, value) in values.indexed) {
++      shader.setFloat(index, value);
++    }
++    shader
++      ..setImageSampler(0, digits, filterQuality: FilterQuality.medium)
++      ..setImageSampler(1, scene, filterQuality: FilterQuality.medium);
++    canvas.drawRect(
++      Offset.zero & size,
++      Paint()
++        ..shader = shader
++        ..color = white.withValues(alpha: face.alpha),
++    );
++    shader.dispose();
++    if (color != white) {
++      _paintText(
++        canvas,
++        size,
++        face,
++        Paint()..color = color.withValues(alpha: 0.4 * face.alpha),
++      );
++    }
++  }
++
++  @override
++  bool shouldRepaint(_BigDigitsPainter old) =>
++      old.text != text ||
++      old.look != look ||
++      old.accent != accent ||
++      old.program != program ||
++      !listEquals(old.faces, faces) ||
++      !listEquals(old.digits, digits) ||
++      old.scene != scene ||
++      old.origin != origin ||
++      old.screen != screen ||
++      old.glass != glass;
++}
++
++/// The lock screen's own wallpaper, or the desktop's.
++(WallpaperResource, Alignment, double) _lockWallpaper(
++  BuildContext context,
++  WidgetRef ref,
++  ShellLockScreenSettings settings,
++) {
++  final outputName = ref.watch(
++    sceneDisplayLayoutProvider(ShellPart.of(context))
++        .select((layout) => layout?.mainOutput?.name),
++  );
++  final assignment = ref.watch(
++    wallpaperControllerProvider.select((state) => state.assignment),
++  );
++  final custom = WallpaperResource.fromPersistenceValue(settings.wallpaper);
++  if (custom != null) return (custom, Alignment.center, 1);
++  if (outputName == null) {
++    final span = assignment.spanAlignment;
++    return (assignment.all, Alignment(span.x, span.y), assignment.zoom);
++  }
++  final span = assignment.alignmentForOutput(outputName);
++  return (
++    assignment.forOutput(outputName),
++    Alignment(span.x, span.y),
++    assignment.zoomForOutput(outputName),
++  );
++}
++
++/// The subject over the clock, unless the look says otherwise.
++class _LockDepth extends StatelessWidget {
++  const _LockDepth({required this.unlockProgress});
++
++  final Animation<double> unlockProgress;
++
++  @override
++  Widget build(BuildContext context) => LockLook.now.depth
++      ? _LockPicture(
++          unlockProgress: unlockProgress,
++          child: const _LockDepthForeground(moves: true),
++        )
++      : const SizedBox.shrink();
++}
++
++/// The lock wallpaper, or its subject, as the lock leaves. Its blur, its cut
++/// and its fade would each take a pass over the whole screen in every frame,
++/// so it leaves as one picture taken while it stood still. With the `glide`
++/// exit it stays and fades into home's.
++class _LockPicture extends ConsumerStatefulWidget {
++  const _LockPicture({required this.unlockProgress, required this.child});
++
++  final Animation<double> unlockProgress;
++  final Widget child;
++
++  @override
++  ConsumerState<_LockPicture> createState() => _LockPictureState();
++}
++
++class _LockPictureState extends ConsumerState<_LockPicture> {
++  static double _gone(double progress) =>
++      UnlockFlight.style.lockExit == 'glide'
++      ? Motion.sessionTransitionCurve.transform(unit(progress))
++      : 0;
++
++  /// Just under 1 is enough for the picture to stand in.
++  static final _shown = Animatable<double>.fromCallback(
++    (progress) => progress <= 0 ? 1 : math.min(0.999, 1 - _gone(progress)),
++  );
++  late Animation<double> _opacity = widget.unlockProgress.drive(_shown);
++
++  @override
++  void didUpdateWidget(covariant _LockPicture old) {
++    super.didUpdateWidget(old);
++    if (!identical(old.unlockProgress, widget.unlockProgress)) {
++      _opacity = widget.unlockProgress.drive(_shown);
++    }
++  }
++
++  @override
++  Widget build(BuildContext context) {
++    // A video cannot be taken a picture of.
++    final still = ref.watch(mobileWallpaperClientProvider) == null;
++    return AnimatedBuilder(
++      animation: widget.unlockProgress,
++      builder: (context, child) => FractionalTranslation(
++        translation: Offset(0, _gone(widget.unlockProgress.value)),
++        child: child,
++      ),
++      child: FadeSnapshot(
++        opacity: _opacity,
++        snapshotEnabled: still,
++        child: widget.child,
++      ),
++    );
++  }
++}
+new file mode 100644
+--- /dev/null
++++ b/plugins/denial_desktop/lib/src/widgets/lock/glass_digits.dart
+@@ -0,0 +1,119 @@
++import 'dart:math' as math;
++import 'dart:typed_data';
++
++/// Turns text drawn as RGBA [pixels] into what the clock's glass shader reads:
++/// red and green the way out of the letter, blue how deep inside it (0 at its
++/// edge, 1 past the bevel) and alpha its shape, premultiplied. Also returns the
++/// bevel's depth in logical pixels, [ratio] of these pixels each.
++(Uint8List, double) bakeGlassDigits(
++  Uint8List pixels,
++  int width,
++  int height,
++  double ratio,
++) {
++  final count = width * height;
++  final depth = Float32List(count);
++  const far = 1e12;
++  // The exact distance to the nearest pixel outside, squared, one direction
++  // after the other (Felzenszwalb and Huttenlocher).
++  final longest = math.max(width, height);
++  final f = Float64List(longest + 2), z = Float64List(longest + 3);
++  final v = Int32List(longest + 2);
++  void line(int start, int step, int length, double Function(int) read) {
++    // Beyond the picture is outside too.
++    final n = length + 2;
++    f[0] = 0;
++    f[n - 1] = 0;
++    for (var i = 0; i < length; i++) {
++      f[i + 1] = read(start + i * step);
++    }
++    var k = 0;
++    v[0] = 0;
++    z[0] = -far;
++    z[1] = far;
++    for (var q = 1; q < n; q++) {
++      double cross() =>
++          ((f[q] + q * q) - (f[v[k]] + v[k] * v[k])) / (2 * q - 2 * v[k]);
++      var s = cross();
++      while (s <= z[k]) {
++        k--;
++        s = cross();
++      }
++      k++;
++      v[k] = q;
++      z[k] = s;
++      z[k + 1] = far;
++    }
++    k = 0;
++    for (var q = 1; q <= length; q++) {
++      while (z[k + 1] < q) {
++        k++;
++      }
++      final d = q - v[k];
++      depth[start + (q - 1) * step] = d * d + f[v[k]];
++    }
++  }
++
++  for (var x = 0; x < width; x++) {
++    line(x, width, height, (i) => pixels[i * 4 + 3] > 127 ? 1e9 : 0);
++  }
++  for (var y = 0; y < height; y++) {
++    line(y * width, 1, width, (i) => depth[i]);
++  }
++  for (var i = 0; i < count; i++) {
++    depth[i] = math.sqrt(depth[i]) / ratio;
++  }
++  // Smooth, so the light runs evenly around the digits.
++  final radius = math.max(1, (1.2 * ratio).round());
++  final row = Float32List(longest);
++  void soften(int start, int step, int length) {
++    var sum = 0.0;
++    for (var i = 0; i < length; i++) {
++      row[i] = depth[start + i * step];
++    }
++    double at(int i) => i < 0 || i >= length ? 0 : row[i];
++    for (var i = -radius; i < radius; i++) {
++      sum += at(i);
++    }
++    for (var i = 0; i < length; i++) {
++      sum += at(i + radius);
++      depth[start + i * step] = sum / (2 * radius + 1);
++      sum -= at(i - radius);
++    }
++  }
++
++  for (var pass = 0; pass < 2; pass++) {
++    for (var y = 0; y < height; y++) {
++      soften(y * width, 1, width);
++    }
++    for (var x = 0; x < width; x++) {
++      soften(x, width, height);
++    }
++  }
++  var deepest = 0.5;
++  for (var i = 0; i < count; i++) {
++    if (depth[i] > deepest) deepest = depth[i];
++  }
++  final bevel = math.min(13.0, deepest * 0.95);
++  final out = Uint8List(count * 4);
++  for (var y = 0; y < height; y++) {
++    for (var x = 0; x < width; x++) {
++      final i = y * width + x;
++      final alpha = pixels[i * 4 + 3];
++      if (alpha == 0) continue;
++      final left = depth[x > 0 ? i - 1 : i];
++      final right = depth[x < width - 1 ? i + 1 : i];
++      final up = depth[y > 0 ? i - width : i];
++      final down = depth[y < height - 1 ? i + width : i];
++      var nx = left - right, ny = up - down;
++      final length = math.sqrt(nx * nx + ny * ny) + 1e-6;
++      nx /= length;
++      ny /= length;
++      out[i * 4] = ((nx * 0.5 + 0.5) * alpha).round();
++      out[i * 4 + 1] = ((ny * 0.5 + 0.5) * alpha).round();
++      out[i * 4 + 2] = (math.min(1.0, depth[i] / bevel) * alpha).round();
++      out[i * 4 + 3] = alpha;
++    }
++  }
++  return (out, bevel);
++}
+new file mode 100644
+--- /dev/null
++++ b/plugins/denial_desktop/shaders/clock_glass.frag
+@@ -0,0 +1,68 @@
++#version 460 core
++
++// The lock screen's clock as glass: digits with a rounded edge that bend the
++// lock wallpaper behind them. The digits come as an image made once a minute
++// (red and green the way out of the digit, blue how deep inside, alpha the
++// digit's shape), the wallpaper as the lock screen shows it.
++
++#include <flutter/runtime_effect.glsl>
++
++precision highp float;
++
++// The clock's box and where it sits on the screen, in logical pixels.
++uniform vec2 uSize;
++uniform vec2 uOrigin;
++uniform vec2 uScreen;
++uniform float uBend;
++uniform float uDispersion;
++uniform float uSaturation;
++uniform float uBrightness;
++uniform vec2 uLight;
++uniform float uLightIntensity;
++uniform float uOppositeLight;
++uniform float uEdge;
++// The depth of the edge, in logical pixels.
++uniform float uBevel;
++
++uniform sampler2D uDigits;
++uniform sampler2D uScene;
++
++out vec4 fragColor;
++
++vec3 sceneAt(vec2 at) {
++  return texture(uScene, clamp(at / uScreen, vec2(0.002), vec2(0.998))).rgb;
++}
++
++void main() {
++  vec2 p = FlutterFragCoord().xy;
++  vec4 digit = texture(uDigits, p / uSize);
++  if (digit.a < 0.004) {
++    fragColor = vec4(0.0);
++    return;
++  }
++  vec2 outward = digit.rg / digit.a * 2.0 - 1.0;
++  float inside = clamp(digit.b / digit.a, 0.0, 1.0);
++  float away = 1.0 - inside;
++  vec2 bend = outward * pow(away, 2.2) * uBend;
++  vec2 at = uOrigin + p;
++  vec3 color;
++  if (uDispersion > 0.0) {
++    float spread = 0.25 * uDispersion;
++    color = vec3(sceneAt(at + bend * (1.0 - spread)).r, sceneAt(at + bend).g,
++                 sceneAt(at + bend * (1.0 + spread)).b);
++  } else {
++    color = sceneAt(at + bend);
++  }
++  float grey = dot(color, vec3(0.299, 0.587, 0.114));
++  color = mix(vec3(grey), color * 1.12, uSaturation);
++  // Lifted towards white, so the time reads over any picture.
++  color = mix(color, vec3(1.0), clamp(0.32 + uBrightness, 0.0, 1.0));
++  float facing = dot(outward, uLight);
++  float lit = pow(max(facing, 0.0), 1.5) * uLightIntensity;
++  float opposite = pow(max(-facing, 0.0), 1.5) * uOppositeLight;
++  float rim = clamp(1.0 - inside * uBevel / 1.5, 0.0, 1.0);
++  float soft = away * away * away;
++  color += uEdge * (rim * (0.18 + 0.85 * lit + 0.75 * opposite) +
++                    soft * (0.22 * lit + 0.12 * opposite));
++  fragColor = vec4(clamp(color, 0.0, 1.0) * digit.a, digit.a);
++}
+new file mode 100644
+--- /dev/null
++++ b/plugins/denial_desktop/test/glass_digits_test.dart
+@@ -0,0 +1,24 @@
++import 'dart:typed_data';
++
++import 'package:denial_desktop/src/widgets/lock/glass_digits.dart';
++import 'package:flutter_test/flutter_test.dart';
++
++void main() {
++  test('a bar is deepest in its middle and points outward at its sides', () {
++    const width = 60, height = 80;
++    final pixels = Uint8List(width * height * 4);
++    for (var y = 10; y < 70; y++) {
++      for (var x = 15; x < 45; x++) {
++        pixels[(y * width + x) * 4 + 3] = 255;
++      }
++    }
++    final (out, bevel) = bakeGlassDigits(pixels, width, height, 1);
++    int at(int x, int y, int channel) => out[(y * width + x) * 4 + channel];
++    expect(bevel, 13);
++    expect(at(5, 40, 3), 0);
++    expect(at(29, 40, 2), greaterThan(230));
++    expect(at(16, 40, 2), lessThan(60));
++    expect(at(17, 40, 0), lessThan(20));
++    expect(at(42, 40, 0), greaterThan(235));
++  });
++}
+new file mode 100644
